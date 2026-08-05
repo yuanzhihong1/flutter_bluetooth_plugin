@@ -8,6 +8,8 @@ import UIKit
 /// expose public Classic RFCOMM, adapter renaming, programmatic Bluetooth
 /// enabling, bonding management, connection priority, or PHY control.
 public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, CBCentralManagerDelegate, CBPeripheralDelegate, CBPeripheralManagerDelegate {
+  private static let operationTimeout: TimeInterval = 30
+
   private var centralManager: CBCentralManager?
   private var peripheralManager: CBPeripheralManager?
   private var eventSink: FlutterEventSink?
@@ -16,8 +18,7 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
   private var isAdvertising = false
 
   private var pendingPermissionResults: [FlutterResult] = []
-  private var pendingConnectResults: [String: FlutterResult] = [:]
-  private var pendingConnectTimers: [String: Timer] = [:]
+  private var pendingConnectResults: [String: PendingOperation] = [:]
   private var pendingDiscoveries: [String: ServiceDiscoverySession] = [:]
   private var pendingCharacteristicReads: [String: FlutterResult] = [:]
   private var pendingCharacteristicWrites: [String: FlutterResult] = [:]
@@ -25,7 +26,10 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
   private var pendingDescriptorWrites: [String: FlutterResult] = [:]
   private var pendingNotificationResults: [String: FlutterResult] = [:]
   private var pendingRssiResults: [String: FlutterResult] = [:]
+  private var pendingOperationTimeouts: [String: Timer] = [:]
   private var pendingAdvertisingResult: FlutterResult?
+  private var pendingCentralStateActions: [() -> Void] = []
+  private var pendingPeripheralStateActions: [() -> Void] = []
   private var localCharacteristics: [String: CBMutableCharacteristic] = [:]
   private var localCharacteristicValues: [String: Data] = [:]
 
@@ -103,7 +107,7 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
       // so the cross-platform Future<void> API can be called safely.
       result(nil)
     case "readPhy":
-      result(["deviceId": (call.arguments as? [String: Any])?["deviceId"] as? String ?? "", "txPhy": "unknown", "rxPhy": "unknown"])
+      readPhy(arguments: call.arguments, result: result)
     case "requestConnectionPriority":
       // Android-only connection priority hint; CoreBluetooth manages this automatically.
       result(false)
@@ -111,7 +115,7 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
       // Pairing is system-managed on iOS and not exposed as create/remove bond APIs.
       result(false)
     case "isPeripheralSupported":
-      result(true)
+      result(ensurePeripheralManager().state != .unsupported)
     case "startAdvertising":
       startAdvertising(arguments: call.arguments, result: result)
     case "stopAdvertising":
@@ -162,13 +166,66 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
     return peripheralManager!
   }
 
+  /// CoreBluetooth reports its initial state asynchronously. Defer operations
+  /// that require a powered-on central instead of failing while state is unknown.
+  private func withPoweredOnCentral(result: @escaping FlutterResult, operation: @escaping (CBCentralManager) -> Void) {
+    let manager = ensureCentralManager()
+    if manager.state == .unknown || manager.state == .resetting {
+      pendingCentralStateActions.append { [weak self] in
+        guard let self = self else {
+          result(FlutterError(code: "plugin_unavailable", message: "Bluetooth plugin is no longer available.", details: nil))
+          return
+        }
+        self.withPoweredOnCentral(result: result, operation: operation)
+      }
+      return
+    }
+    guard manager.state == .poweredOn else {
+      result(FlutterError(code: "bluetooth_unavailable", message: "Bluetooth is not powered on.", details: adapterStateString(manager.state)))
+      return
+    }
+    operation(manager)
+  }
+
+  /// Peripheral-manager state is asynchronous for the same reason as central state.
+  private func withPoweredOnPeripheral(result: @escaping FlutterResult, operation: @escaping (CBPeripheralManager) -> Void) {
+    let manager = ensurePeripheralManager()
+    if manager.state == .unknown || manager.state == .resetting {
+      pendingPeripheralStateActions.append { [weak self] in
+        guard let self = self else {
+          result(FlutterError(code: "plugin_unavailable", message: "Bluetooth plugin is no longer available.", details: nil))
+          return
+        }
+        self.withPoweredOnPeripheral(result: result, operation: operation)
+      }
+      return
+    }
+    guard manager.state == .poweredOn else {
+      result(FlutterError(code: "bluetooth_unavailable", message: "Bluetooth is not powered on.", details: adapterStateString(manager.state)))
+      return
+    }
+    operation(manager)
+  }
+
+  private func runPendingCentralStateActions() {
+    let actions = pendingCentralStateActions
+    pendingCentralStateActions.removeAll()
+    actions.forEach { $0() }
+  }
+
+  private func runPendingPeripheralStateActions() {
+    let actions = pendingPeripheralStateActions
+    pendingPeripheralStateActions.removeAll()
+    actions.forEach { $0() }
+  }
+
   private func adapterInfoMap() -> [String: Any] {
     let manager = ensureCentralManager()
     return [
       "isSupported": manager.state != .unsupported,
       "state": adapterStateString(manager.state),
       "isBleSupported": manager.state != .unsupported,
-      "isMultipleAdvertisementSupported": true,
+      "isMultipleAdvertisementSupported": false,
       "isOffloadedFilteringSupported": false,
       "isOffloadedScanBatchingSupported": false,
       "isLe2MPhySupported": false,
@@ -199,33 +256,51 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
       result(FlutterError(code: "settings_unavailable", message: "Unable to create the app settings URL.", details: nil))
       return
     }
-    UIApplication.shared.open(url, options: [:]) { _ in
-      result(nil)
+    UIApplication.shared.open(url, options: [:]) { opened in
+      if opened {
+        result(nil)
+      } else {
+        result(FlutterError(code: "settings_unavailable", message: "Unable to open application settings.", details: nil))
+      }
     }
   }
 
   private func startScan(arguments: Any?, result: @escaping FlutterResult) {
-    let manager = ensureCentralManager()
-    guard manager.state == .poweredOn else {
-      result(FlutterError(code: "bluetooth_unavailable", message: "Bluetooth is not powered on.", details: adapterStateString(manager.state)))
+    let args = arguments as? [String: Any] ?? [:]
+    guard let services = bluetoothUuidList(args["serviceUuids"]) else {
+      result(FlutterError(code: "invalid_arguments", message: "serviceUuids must contain valid Bluetooth UUID strings.", details: nil))
+      return
+    }
+    let timeoutMs: Int?
+    if isNullValue(args["timeoutMs"]) {
+      timeoutMs = nil
+    } else if let value = nonNegativeInteger(args["timeoutMs"]) {
+      timeoutMs = value
+    } else {
+      result(FlutterError(code: "invalid_arguments", message: "timeoutMs must be a non-negative integer.", details: nil))
       return
     }
 
-    let args = arguments as? [String: Any] ?? [:]
-    let serviceUuidStrings = args["serviceUuids"] as? [String] ?? []
-    let services = serviceUuidStrings.map { CBUUID(string: $0) }
     let allowDuplicates = args["allowDuplicates"] as? Bool ?? false
-    let timeoutMs = args["timeoutMs"] as? Int
     let options = [CBCentralManagerScanOptionAllowDuplicatesKey: allowDuplicates]
 
-    manager.scanForPeripherals(withServices: services.isEmpty ? nil : services, options: options)
-    scanTimer?.invalidate()
-    if let timeoutMs = timeoutMs, timeoutMs > 0 {
-      scanTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(timeoutMs) / 1000.0, repeats: false) { [weak self] _ in
-        self?.centralManager?.stopScan()
+    withPoweredOnCentral(result: result) { [weak self] manager in
+      guard let self = self else {
+        result(FlutterError(code: "plugin_unavailable", message: "Bluetooth plugin is no longer available.", details: nil))
+        return
       }
+      manager.scanForPeripherals(withServices: services.isEmpty ? nil : services, options: options)
+      self.scanTimer?.invalidate()
+      if let timeoutMs = timeoutMs, timeoutMs > 0 {
+        self.scanTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(timeoutMs) / 1000.0, repeats: false) { [weak self] _ in
+          self?.scanTimer = nil
+          self?.centralManager?.stopScan()
+        }
+      } else {
+        self.scanTimer = nil
+      }
+      result(nil)
     }
-    result(nil)
   }
 
   private func stopScan(result: @escaping FlutterResult) {
@@ -238,13 +313,16 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
   private func getConnectedDevices(arguments: Any?, result: @escaping FlutterResult) {
     let manager = ensureCentralManager()
     let args = arguments as? [String: Any] ?? [:]
-    let serviceUuidStrings = args["serviceUuids"] as? [String] ?? []
+    guard let serviceUuids = bluetoothUuidList(args["serviceUuids"]) else {
+      result(FlutterError(code: "invalid_arguments", message: "serviceUuids must contain valid Bluetooth UUID strings.", details: nil))
+      return
+    }
     let connected: [CBPeripheral]
 
-    if serviceUuidStrings.isEmpty {
+    if serviceUuids.isEmpty {
       connected = peripherals.values.filter { $0.state == .connected }
     } else {
-      connected = manager.retrieveConnectedPeripherals(withServices: serviceUuidStrings.map { CBUUID(string: $0) })
+      connected = manager.retrieveConnectedPeripherals(withServices: serviceUuids)
       connected.forEach { remember($0) }
     }
 
@@ -268,49 +346,81 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
   }
 
   private func connect(arguments: Any?, result: @escaping FlutterResult) {
-    let manager = ensureCentralManager()
-    guard manager.state == .poweredOn else {
-      result(FlutterError(code: "bluetooth_unavailable", message: "Bluetooth is not powered on.", details: adapterStateString(manager.state)))
-      return
-    }
-
     let args = arguments as? [String: Any] ?? [:]
-    guard let deviceId = args["deviceId"] as? String, let peripheral = peripheral(for: deviceId) else {
-      result(FlutterError(code: "device_not_found", message: "Device was not found. Scan first or pass a known iOS peripheral UUID.", details: nil))
+    guard let requestedDeviceId = nonEmptyString(args["deviceId"]) else {
+      result(FlutterError(code: "invalid_arguments", message: "deviceId is required.", details: nil))
+      return
+    }
+    let timeoutMs: Int?
+    if isNullValue(args["timeoutMs"]) {
+      timeoutMs = nil
+    } else if let value = nonNegativeInteger(args["timeoutMs"]) {
+      timeoutMs = value
+    } else {
+      result(FlutterError(code: "invalid_arguments", message: "timeoutMs must be a non-negative integer.", details: nil))
       return
     }
 
-    remember(peripheral)
-    peripheral.delegate = self
-    if peripheral.state == .connected {
-      result(nil)
-      sendConnectionEvent(deviceId: deviceId, state: "connected", status: nil)
-      return
-    }
+    withPoweredOnCentral(result: result) { [weak self] manager in
+      guard let self = self else {
+        result(FlutterError(code: "plugin_unavailable", message: "Bluetooth plugin is no longer available.", details: nil))
+        return
+      }
+      guard let peripheral = self.peripheral(for: requestedDeviceId) else {
+        result(FlutterError(code: "device_not_found", message: "Device was not found. Scan first or pass a known iOS peripheral UUID.", details: nil))
+        return
+      }
 
-    pendingConnectResults[deviceId] = result
-    pendingConnectTimers[deviceId]?.invalidate()
-    if let timeoutMs = args["timeoutMs"] as? Int, timeoutMs > 0 {
-      pendingConnectTimers[deviceId] = Timer.scheduledTimer(withTimeInterval: TimeInterval(timeoutMs) / 1000.0, repeats: false) { [weak self] _ in
-        guard let self = self else { return }
-        self.centralManager?.cancelPeripheralConnection(peripheral)
-        self.finishConnect(deviceId: deviceId) { callback in
-          callback(FlutterError(code: "connect_timeout", message: "Connection timed out.", details: nil))
+      self.remember(peripheral)
+      peripheral.delegate = self
+      let deviceId = peripheral.identifier.uuidString
+      if peripheral.state == .connected {
+        result(nil)
+        self.sendConnectionEvent(deviceId: deviceId, state: "connected", status: nil)
+        return
+      }
+      guard peripheral.state != .connecting,
+        peripheral.state != .disconnecting,
+        self.pendingConnectResults[deviceId] == nil
+      else {
+        result(FlutterError(code: "operation_in_progress", message: "A connection operation is already running for this device.", details: nil))
+        return
+      }
+
+      let operation = PendingOperation(result: result)
+      self.pendingConnectResults[deviceId] = operation
+      if let timeoutMs = timeoutMs, timeoutMs > 0 {
+        operation.timer = Timer.scheduledTimer(withTimeInterval: TimeInterval(timeoutMs) / 1000.0, repeats: false) { [weak self, weak peripheral] _ in
+          guard let self = self else { return }
+          if let peripheral = peripheral {
+            self.centralManager?.cancelPeripheralConnection(peripheral)
+          }
+          self.pendingConnectResults.removeValue(forKey: deviceId)?.complete(
+            FlutterError(code: "connect_timeout", message: "Connection timed out.", details: nil)
+          )
         }
       }
-    }
 
-    manager.connect(peripheral, options: nil)
-    sendConnectionEvent(deviceId: deviceId, state: "connecting", status: nil)
+      manager.connect(peripheral, options: nil)
+      self.sendConnectionEvent(deviceId: deviceId, state: "connecting", status: nil)
+    }
   }
 
   private func disconnect(arguments: Any?, result: @escaping FlutterResult) {
     let args = arguments as? [String: Any] ?? [:]
-    guard let deviceId = args["deviceId"] as? String, let peripheral = peripheral(for: deviceId) else {
+    guard let requestedDeviceId = nonEmptyString(args["deviceId"]), let peripheral = peripheral(for: requestedDeviceId) else {
       result(FlutterError(code: "device_not_found", message: "Device was not found.", details: nil))
       return
     }
+    let deviceId = peripheral.identifier.uuidString
+    failPendingDeviceOperations(deviceId: deviceId, code: "operation_cancelled", message: "Operation was cancelled because the device is disconnecting.")
+    if peripheral.state == .disconnected {
+      sendConnectionEvent(deviceId: deviceId, state: "disconnected", status: nil)
+      result(nil)
+      return
+    }
     centralManager?.cancelPeripheralConnection(peripheral)
+    sendConnectionEvent(deviceId: deviceId, state: "disconnecting", status: nil)
     result(nil)
   }
 
@@ -340,6 +450,11 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
 
     peripheral.delegate = self
     pendingDiscoveries[deviceId] = ServiceDiscoverySession(result: result)
+    scheduleOperationTimeout("discoverServices", key: deviceId) { [weak self] in
+      self?.pendingDiscoveries.removeValue(forKey: deviceId)?.result(
+        FlutterError(code: "operation_timeout", message: "GATT service discovery timed out.", details: nil)
+      )
+    }
     peripheral.discoverServices(nil)
   }
 
@@ -352,7 +467,17 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
       result(FlutterError(code: "characteristic_not_found", message: "Characteristic was not found. Discover services first.", details: nil))
       return
     }
-    pendingCharacteristicReads[characteristicKey(request.deviceId, request.serviceUuid, request.characteristicUuid)] = result
+    let key = characteristicKey(request.deviceId, request.serviceUuid, request.characteristicUuid)
+    guard pendingCharacteristicReads[key] == nil else {
+      result(FlutterError(code: "operation_in_progress", message: "A characteristic read is already running for this attribute.", details: nil))
+      return
+    }
+    pendingCharacteristicReads[key] = result
+    scheduleOperationTimeout("readCharacteristic", key: key) { [weak self] in
+      self?.pendingCharacteristicReads.removeValue(forKey: key)?(
+        FlutterError(code: "operation_timeout", message: "Characteristic read timed out.", details: nil)
+      )
+    }
     peripheral.readValue(for: characteristic)
   }
 
@@ -367,7 +492,11 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
     }
 
     let args = arguments as? [String: Any] ?? [:]
-    let data = Data(byteArray(args["value"]))
+    guard let bytes = byteArray(args["value"]) else {
+      result(FlutterError(code: "invalid_arguments", message: "value must be FlutterStandardTypedData.", details: nil))
+      return
+    }
+    let data = Data(bytes)
     let writeTypeName = args["writeType"] as? String ?? "withResponse"
     if writeTypeName == "withoutResponse" {
       peripheral.writeValue(data, for: characteristic, type: .withoutResponse)
@@ -375,7 +504,17 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
       return
     }
 
-    pendingCharacteristicWrites[characteristicKey(request.deviceId, request.serviceUuid, request.characteristicUuid)] = result
+    let key = characteristicKey(request.deviceId, request.serviceUuid, request.characteristicUuid)
+    guard pendingCharacteristicWrites[key] == nil else {
+      result(FlutterError(code: "operation_in_progress", message: "A characteristic write is already running for this attribute.", details: nil))
+      return
+    }
+    pendingCharacteristicWrites[key] = result
+    scheduleOperationTimeout("writeCharacteristic", key: key) { [weak self] in
+      self?.pendingCharacteristicWrites.removeValue(forKey: key)?(
+        FlutterError(code: "operation_timeout", message: "Characteristic write timed out.", details: nil)
+      )
+    }
     peripheral.writeValue(data, for: characteristic, type: .withResponse)
   }
 
@@ -391,7 +530,17 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
 
     let args = arguments as? [String: Any] ?? [:]
     let enable = args["enable"] as? Bool ?? false
-    pendingNotificationResults[characteristicKey(request.deviceId, request.serviceUuid, request.characteristicUuid)] = result
+    let key = characteristicKey(request.deviceId, request.serviceUuid, request.characteristicUuid)
+    guard pendingNotificationResults[key] == nil else {
+      result(FlutterError(code: "operation_in_progress", message: "A notification state change is already running for this attribute.", details: nil))
+      return
+    }
+    pendingNotificationResults[key] = result
+    scheduleOperationTimeout("setCharacteristicNotification", key: key) { [weak self] in
+      self?.pendingNotificationResults.removeValue(forKey: key)?(
+        FlutterError(code: "operation_timeout", message: "Notification state change timed out.", details: nil)
+      )
+    }
     peripheral.setNotifyValue(enable, for: characteristic)
   }
 
@@ -404,7 +553,17 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
       result(FlutterError(code: "descriptor_not_found", message: "Descriptor was not found. Discover services first.", details: nil))
       return
     }
-    pendingDescriptorReads[descriptorKey(request.deviceId, request.serviceUuid, request.characteristicUuid, request.descriptorUuid)] = result
+    let key = descriptorKey(request.deviceId, request.serviceUuid, request.characteristicUuid, request.descriptorUuid)
+    guard pendingDescriptorReads[key] == nil else {
+      result(FlutterError(code: "operation_in_progress", message: "A descriptor read is already running for this attribute.", details: nil))
+      return
+    }
+    pendingDescriptorReads[key] = result
+    scheduleOperationTimeout("readDescriptor", key: key) { [weak self] in
+      self?.pendingDescriptorReads.removeValue(forKey: key)?(
+        FlutterError(code: "operation_timeout", message: "Descriptor read timed out.", details: nil)
+      )
+    }
     peripheral.readValue(for: descriptor)
   }
 
@@ -418,8 +577,22 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
       return
     }
     let args = arguments as? [String: Any] ?? [:]
-    let data = Data(byteArray(args["value"]))
-    pendingDescriptorWrites[descriptorKey(request.deviceId, request.serviceUuid, request.characteristicUuid, request.descriptorUuid)] = result
+    guard let bytes = byteArray(args["value"]) else {
+      result(FlutterError(code: "invalid_arguments", message: "value must be FlutterStandardTypedData.", details: nil))
+      return
+    }
+    let data = Data(bytes)
+    let key = descriptorKey(request.deviceId, request.serviceUuid, request.characteristicUuid, request.descriptorUuid)
+    guard pendingDescriptorWrites[key] == nil else {
+      result(FlutterError(code: "operation_in_progress", message: "A descriptor write is already running for this attribute.", details: nil))
+      return
+    }
+    pendingDescriptorWrites[key] = result
+    scheduleOperationTimeout("writeDescriptor", key: key) { [weak self] in
+      self?.pendingDescriptorWrites.removeValue(forKey: key)?(
+        FlutterError(code: "operation_timeout", message: "Descriptor write timed out.", details: nil)
+      )
+    }
     peripheral.writeValue(data, for: descriptor)
   }
 
@@ -429,7 +602,16 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
       result(FlutterError(code: "device_not_found", message: "Device was not found.", details: nil))
       return
     }
+    guard pendingRssiResults[deviceId] == nil else {
+      result(FlutterError(code: "operation_in_progress", message: "An RSSI read is already running for this device.", details: nil))
+      return
+    }
     pendingRssiResults[deviceId] = result
+    scheduleOperationTimeout("readRssi", key: deviceId) { [weak self] in
+      self?.pendingRssiResults.removeValue(forKey: deviceId)?(
+        FlutterError(code: "operation_timeout", message: "RSSI read timed out.", details: nil)
+      )
+    }
     peripheral.readRSSI()
   }
 
@@ -455,27 +637,46 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
     result(peripheral.maximumWriteValueLength(for: type))
   }
 
+  private func readPhy(arguments: Any?, result: @escaping FlutterResult) {
+    let args = arguments as? [String: Any] ?? [:]
+    guard let deviceId = nonEmptyString(args["deviceId"]) else {
+      result(FlutterError(code: "invalid_arguments", message: "deviceId is required.", details: nil))
+      return
+    }
+    result(["deviceId": deviceId, "txPhy": "unknown", "rxPhy": "unknown"])
+  }
+
   private func startAdvertising(arguments: Any?, result: @escaping FlutterResult) {
-    let manager = ensurePeripheralManager()
-    guard manager.state == .poweredOn else {
-      result(FlutterError(code: "bluetooth_unavailable", message: "Bluetooth is not powered on.", details: adapterStateString(manager.state)))
+    guard pendingAdvertisingResult == nil else {
+      result(FlutterError(code: "operation_in_progress", message: "An advertising start is already pending.", details: nil))
       return
     }
     let args = arguments as? [String: Any] ?? [:]
     let data = args["advertisementData"] as? [String: Any] ?? [:]
-    var advertisement: [String: Any] = [:]
-    if let localName = data["localName"] as? String {
-      advertisement[CBAdvertisementDataLocalNameKey] = localName
+    guard let serviceUuids = bluetoothUuidList(data["serviceUuids"]) else {
+      result(FlutterError(code: "invalid_arguments", message: "advertisementData.serviceUuids must contain valid Bluetooth UUID strings.", details: nil))
+      return
     }
-    let serviceUuids = (data["serviceUuids"] as? [String] ?? []).map { CBUUID(string: $0) }
-    if !serviceUuids.isEmpty {
-      advertisement[CBAdvertisementDataServiceUUIDsKey] = serviceUuids
+    withPoweredOnPeripheral(result: result) { [weak self] manager in
+      guard let self = self else {
+        result(FlutterError(code: "plugin_unavailable", message: "Bluetooth plugin is no longer available.", details: nil))
+        return
+      }
+      var advertisement: [String: Any] = [:]
+      if let localName = data["localName"] as? String {
+        advertisement[CBAdvertisementDataLocalNameKey] = localName
+      }
+      if !serviceUuids.isEmpty {
+        advertisement[CBAdvertisementDataServiceUUIDsKey] = serviceUuids
+      }
+      self.pendingAdvertisingResult = result
+      manager.startAdvertising(advertisement)
     }
-    pendingAdvertisingResult = result
-    manager.startAdvertising(advertisement)
   }
 
   private func stopAdvertising(result: @escaping FlutterResult) {
+    pendingAdvertisingResult?(FlutterError(code: "operation_cancelled", message: "Advertising start was cancelled.", details: nil))
+    pendingAdvertisingResult = nil
     peripheralManager?.stopAdvertising()
     isAdvertising = false
     sendEvent(["type": "advertisingState", "isAdvertising": false])
@@ -483,16 +684,29 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
   }
 
   private func setGattServerServices(arguments: Any?, result: @escaping FlutterResult) {
-    let manager = ensurePeripheralManager()
-    manager.removeAllServices()
-    localCharacteristics.removeAll()
-    localCharacteristicValues.removeAll()
     let args = arguments as? [String: Any] ?? [:]
     let services = args["services"] as? [[String: Any]] ?? []
-    for serviceMap in services {
-      manager.add(localService(serviceMap))
+    guard services.allSatisfy(gattServiceByteValuesAreValid) else {
+      result(FlutterError(code: "invalid_arguments", message: "GATT characteristic and descriptor values must be FlutterStandardTypedData.", details: nil))
+      return
     }
-    result(nil)
+    withPoweredOnPeripheral(result: result) { [weak self] manager in
+      guard let self = self else {
+        result(FlutterError(code: "plugin_unavailable", message: "Bluetooth plugin is no longer available.", details: nil))
+        return
+      }
+      manager.removeAllServices()
+      self.localCharacteristics.removeAll()
+      self.localCharacteristicValues.removeAll()
+      for serviceMap in services {
+        guard let service = self.localService(serviceMap) else {
+          result(FlutterError(code: "invalid_arguments", message: "Unable to create a local GATT service.", details: nil))
+          return
+        }
+        manager.add(service)
+      }
+      result(nil)
+    }
   }
 
   private func clearGattServerServices(result: @escaping FlutterResult) {
@@ -510,7 +724,11 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
       result(FlutterError(code: "invalid_arguments", message: "serviceUuid and characteristicUuid are required.", details: nil))
       return
     }
-    let data = Data(byteArray(args["value"]))
+    guard let bytes = byteArray(args["value"]) else {
+      result(FlutterError(code: "invalid_arguments", message: "value must be FlutterStandardTypedData.", details: nil))
+      return
+    }
+    let data = Data(bytes)
     let key = characteristicKey("local", serviceUuid, characteristicUuid)
     localCharacteristicValues[key] = data
     localCharacteristics[key]?.value = data
@@ -530,7 +748,11 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
       result(FlutterError(code: "characteristic_not_found", message: "Local characteristic was not found.", details: nil))
       return
     }
-    let data = Data(byteArray(args["value"]))
+    guard let bytes = byteArray(args["value"]) else {
+      result(FlutterError(code: "invalid_arguments", message: "value must be FlutterStandardTypedData.", details: nil))
+      return
+    }
+    let data = Data(bytes)
     localCharacteristicValues[key] = data
     characteristic.value = data
     result(peripheralManager?.updateValue(data, for: characteristic, onSubscribedCentrals: nil) == true)
@@ -539,6 +761,7 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
   public func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
     sendEvent(["type": "advertisingState", "isAdvertising": isAdvertising, "message": adapterStateString(peripheral.state)])
     flushPermissionResults()
+    runPendingPeripheralStateActions()
   }
 
   public func peripheralManagerDidStartAdvertising(_ peripheral: CBPeripheralManager, error: Error?) {
@@ -558,7 +781,6 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
     sendEvent([
       "type": "gattServerRequest",
       "event": "serviceAdded",
-      "deviceId": "",
       "serviceUuid": service.uuid.uuidString,
       "status": error == nil ? 0 : 1,
       "message": error?.localizedDescription
@@ -589,26 +811,45 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
   }
 
   public func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
+    var updatedValues: [String: Data] = [:]
+    var writeEvents: [[String: Any?]] = []
     for request in requests {
       let serviceUuid = request.characteristic.service?.uuid.uuidString ?? ""
       let characteristicUuid = request.characteristic.uuid.uuidString
       let key = characteristicKey("local", serviceUuid, characteristicUuid)
-      let value = request.value ?? Data()
-      localCharacteristicValues[key] = value
-      if let characteristic = localCharacteristics[key] {
-        characteristic.value = value
+      let fragment = request.value ?? Data()
+      var value = updatedValues[key] ?? localCharacteristicValues[key] ?? Data()
+      guard request.offset <= value.count else {
+        if let first = requests.first {
+          peripheral.respond(to: first, withResult: .invalidOffset)
+        }
+        return
       }
-      sendEvent([
+      if request.offset == 0 {
+        value = fragment
+      } else if request.offset == value.count {
+        value.append(fragment)
+      } else {
+        let replacedEnd = min(value.count, request.offset + fragment.count)
+        value.replaceSubrange(request.offset..<replacedEnd, with: fragment)
+      }
+      updatedValues[key] = value
+      writeEvents.append([
         "type": "gattServerRequest",
         "event": "characteristicWrite",
         "deviceId": centralIdentifier(request.central),
         "serviceUuid": serviceUuid,
         "characteristicUuid": characteristicUuid,
         "offset": request.offset,
-        "value": byteList(value),
+        "value": byteList(fragment),
         "responseNeeded": true
       ])
     }
+    for (key, value) in updatedValues {
+      localCharacteristicValues[key] = value
+      localCharacteristics[key]?.value = value
+    }
+    writeEvents.forEach(sendEvent)
     if let first = requests.first {
       peripheral.respond(to: first, withResult: .success)
     }
@@ -637,6 +878,7 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
   public func centralManagerDidUpdateState(_ central: CBCentralManager) {
     sendEvent(["type": "adapterState", "state": adapterStateString(central.state)])
     flushPermissionResults()
+    runPendingCentralStateActions()
   }
 
   public func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String: Any], rssi RSSI: NSNumber) {
@@ -648,23 +890,26 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
     remember(peripheral)
     peripheral.delegate = self
     let deviceId = peripheral.identifier.uuidString
-    finishConnect(deviceId: deviceId) { callback in callback(nil) }
+    finishConnect(deviceId: deviceId, value: nil)
     sendConnectionEvent(deviceId: deviceId, state: "connected", status: nil)
   }
 
   public func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
     let deviceId = peripheral.identifier.uuidString
-    finishConnect(deviceId: deviceId) { callback in
-      callback(FlutterError(code: "connect_failed", message: error?.localizedDescription ?? "Failed to connect.", details: nil))
-    }
+    finishConnect(
+      deviceId: deviceId,
+      value: FlutterError(code: "connect_failed", message: error?.localizedDescription ?? "Failed to connect.", details: nil)
+    )
     sendConnectionEvent(deviceId: deviceId, state: "disconnected", status: nil)
   }
 
   public func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
     let deviceId = peripheral.identifier.uuidString
-    finishConnect(deviceId: deviceId) { callback in
-      callback(FlutterError(code: "connect_failed", message: error?.localizedDescription ?? "Disconnected before connection completed.", details: nil))
-    }
+    finishConnect(
+      deviceId: deviceId,
+      value: FlutterError(code: "connect_failed", message: error?.localizedDescription ?? "Disconnected before connection completed.", details: nil)
+    )
+    failPendingDeviceOperations(deviceId: deviceId, code: "not_connected", message: "Device disconnected before the operation completed.")
     sendConnectionEvent(deviceId: deviceId, state: "disconnected", status: nil)
   }
 
@@ -727,6 +972,7 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
     let key = characteristicKey(deviceId, serviceUuid, characteristic.uuid.uuidString)
 
     if let result = pendingCharacteristicReads.removeValue(forKey: key) {
+      cancelOperationTimeout("readCharacteristic", key: key)
       if let error = error {
         result(FlutterError(code: "read_failed", message: error.localizedDescription, details: nil))
       } else {
@@ -750,6 +996,7 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
     let serviceUuid = characteristic.service?.uuid.uuidString ?? ""
     let key = characteristicKey(deviceId, serviceUuid, characteristic.uuid.uuidString)
     guard let result = pendingCharacteristicWrites.removeValue(forKey: key) else { return }
+    cancelOperationTimeout("writeCharacteristic", key: key)
     if let error = error {
       result(FlutterError(code: "write_failed", message: error.localizedDescription, details: nil))
     } else {
@@ -762,6 +1009,7 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
     let serviceUuid = characteristic.service?.uuid.uuidString ?? ""
     let key = characteristicKey(deviceId, serviceUuid, characteristic.uuid.uuidString)
     guard let result = pendingNotificationResults.removeValue(forKey: key) else { return }
+    cancelOperationTimeout("setCharacteristicNotification", key: key)
     if let error = error {
       result(FlutterError(code: "notification_failed", message: error.localizedDescription, details: nil))
     } else {
@@ -778,6 +1026,7 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
     )
 
     if let result = pendingDescriptorReads.removeValue(forKey: requestKey) {
+      cancelOperationTimeout("readDescriptor", key: requestKey)
       if let error = error {
         result(FlutterError(code: "descriptor_read_failed", message: error.localizedDescription, details: nil))
       } else {
@@ -805,6 +1054,7 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
       descriptor.uuid.uuidString
     )
     guard let result = pendingDescriptorWrites.removeValue(forKey: requestKey) else { return }
+    cancelOperationTimeout("writeDescriptor", key: requestKey)
     if let error = error {
       result(FlutterError(code: "descriptor_write_failed", message: error.localizedDescription, details: nil))
     } else {
@@ -815,6 +1065,7 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
   public func peripheral(_ peripheral: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
     let deviceId = peripheral.identifier.uuidString
     if let result = pendingRssiResults.removeValue(forKey: deviceId) {
+      cancelOperationTimeout("readRssi", key: deviceId)
       if let error = error {
         result(FlutterError(code: "rssi_failed", message: error.localizedDescription, details: nil))
       } else {
@@ -835,19 +1086,67 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
 
   private func finishDiscovery(deviceId: String, services: [[String: Any]]) {
     guard let session = pendingDiscoveries.removeValue(forKey: deviceId) else { return }
+    cancelOperationTimeout("discoverServices", key: deviceId)
     session.result(services)
   }
 
   private func finishDiscovery(deviceId: String, error: Error) {
     guard let session = pendingDiscoveries.removeValue(forKey: deviceId) else { return }
+    cancelOperationTimeout("discoverServices", key: deviceId)
     session.result(FlutterError(code: "service_discovery_failed", message: error.localizedDescription, details: nil))
   }
 
-  private func finishConnect(deviceId: String, complete: (FlutterResult) -> Void) {
-    pendingConnectTimers.removeValue(forKey: deviceId)?.invalidate()
-    if let result = pendingConnectResults.removeValue(forKey: deviceId) {
-      complete(result)
+  private func finishConnect(deviceId: String, value: Any?) {
+    pendingConnectResults.removeValue(forKey: deviceId)?.complete(value)
+  }
+
+  private func failPendingDeviceOperations(deviceId: String, code: String, message: String) {
+    let failure = FlutterError(code: code, message: message, details: nil)
+    pendingConnectResults.removeValue(forKey: deviceId)?.complete(failure)
+    if let discovery = pendingDiscoveries.removeValue(forKey: deviceId) {
+      cancelOperationTimeout("discoverServices", key: deviceId)
+      discovery.result(failure)
     }
+    if let rssi = pendingRssiResults.removeValue(forKey: deviceId) {
+      cancelOperationTimeout("readRssi", key: deviceId)
+      rssi(failure)
+    }
+
+    let keyPrefix = deviceId + "|"
+    for key in pendingCharacteristicReads.keys.filter({ $0.hasPrefix(keyPrefix) }) {
+      cancelOperationTimeout("readCharacteristic", key: key)
+      pendingCharacteristicReads.removeValue(forKey: key)?(failure)
+    }
+    for key in pendingCharacteristicWrites.keys.filter({ $0.hasPrefix(keyPrefix) }) {
+      cancelOperationTimeout("writeCharacteristic", key: key)
+      pendingCharacteristicWrites.removeValue(forKey: key)?(failure)
+    }
+    for key in pendingDescriptorReads.keys.filter({ $0.hasPrefix(keyPrefix) }) {
+      cancelOperationTimeout("readDescriptor", key: key)
+      pendingDescriptorReads.removeValue(forKey: key)?(failure)
+    }
+    for key in pendingDescriptorWrites.keys.filter({ $0.hasPrefix(keyPrefix) }) {
+      cancelOperationTimeout("writeDescriptor", key: key)
+      pendingDescriptorWrites.removeValue(forKey: key)?(failure)
+    }
+    for key in pendingNotificationResults.keys.filter({ $0.hasPrefix(keyPrefix) }) {
+      cancelOperationTimeout("setCharacteristicNotification", key: key)
+      pendingNotificationResults.removeValue(forKey: key)?(failure)
+    }
+  }
+
+  private func scheduleOperationTimeout(_ operation: String, key: String, onTimeout: @escaping () -> Void) {
+    cancelOperationTimeout(operation, key: key)
+    let operationId = operation + "|" + key
+    pendingOperationTimeouts[operationId] = Timer.scheduledTimer(withTimeInterval: Self.operationTimeout, repeats: false) { [weak self] _ in
+      guard let self = self else { return }
+      self.pendingOperationTimeouts.removeValue(forKey: operationId)
+      onTimeout()
+    }
+  }
+
+  private func cancelOperationTimeout(_ operation: String, key: String) {
+    pendingOperationTimeouts.removeValue(forKey: operation + "|" + key)?.invalidate()
   }
 
   private func flushPermissionResults() {
@@ -979,28 +1278,37 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
     return ["bluetooth": bluetoothPermissionStatus()]
   }
 
-  private func localService(_ map: [String: Any]) -> CBMutableService {
+  private func localService(_ map: [String: Any]) -> CBMutableService? {
     let serviceUuid = CBUUID(string: map["uuid"] as? String ?? "")
     let service = CBMutableService(type: serviceUuid, primary: map["isPrimary"] as? Bool ?? true)
     let characteristics = map["characteristics"] as? [[String: Any]] ?? []
-    service.characteristics = characteristics.map { localCharacteristic(serviceUuid: serviceUuid.uuidString, map: $0) }
+    var parsedCharacteristics: [CBMutableCharacteristic] = []
+    for characteristic in characteristics {
+      guard let parsed = localCharacteristic(serviceUuid: serviceUuid.uuidString, map: characteristic) else {
+        return nil
+      }
+      parsedCharacteristics.append(parsed)
+    }
+    service.characteristics = parsedCharacteristics
     return service
   }
 
-  private func localCharacteristic(serviceUuid: String, map: [String: Any]) -> CBMutableCharacteristic {
+  private func localCharacteristic(serviceUuid: String, map: [String: Any]) -> CBMutableCharacteristic? {
     let characteristicUuid = CBUUID(string: map["uuid"] as? String ?? "")
     let properties = mutableCharacteristicProperties(map["properties"] as? [String] ?? [])
     let permissions = attributePermissions(map["permissions"] as? [String] ?? [])
-    let descriptors = (map["descriptors"] as? [[String: Any]] ?? []).map { descriptor -> CBMutableDescriptor in
+    var descriptors: [CBMutableDescriptor] = []
+    for descriptor in map["descriptors"] as? [[String: Any]] ?? [] {
       let uuid = CBUUID(string: descriptor["uuid"] as? String ?? "")
-      let value = Data(byteArray(descriptor["value"]))
-      return CBMutableDescriptor(type: uuid, value: value)
+      guard let bytes = byteArray(descriptor["value"]) else { return nil }
+      descriptors.append(CBMutableDescriptor(type: uuid, value: Data(bytes)))
     }
-    let value = Data(byteArray(map["value"]))
+    guard let bytes = byteArray(map["value"]) else { return nil }
+    let value = Data(bytes)
     let characteristic = CBMutableCharacteristic(
       type: characteristicUuid,
       properties: properties,
-      value: properties.contains(.read) && !properties.contains(.write) ? value : nil,
+      value: nil,
       permissions: permissions
     )
     characteristic.descriptors = descriptors
@@ -1065,7 +1373,7 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
       "device": deviceMap(peripheral),
       "rssi": rssi,
       "serviceUuids": serviceUuids,
-      "manufacturerData": manufacturerData == nil ? [:] : ["0": byteList(manufacturerData)],
+      "manufacturerData": manufacturerDataMap(manufacturerData),
       "serviceData": serviceDataMap
     ]
     if let localName = localName {
@@ -1078,6 +1386,13 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
       map["isConnectable"] = isConnectable
     }
     return map
+  }
+
+  private func manufacturerDataMap(_ data: Data?) -> [String: FlutterStandardTypedData] {
+    guard let data = data, data.count >= 2 else { return [:] }
+    let companyId = Int(data[data.startIndex]) | (Int(data[data.index(after: data.startIndex)]) << 8)
+    let payload = Data(data.dropFirst(2))
+    return [String(companyId): byteList(payload)]
   }
 
   private func serviceMap(_ service: CBService) -> [String: Any] {
@@ -1122,16 +1437,59 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
     return values
   }
 
-  private func byteArray(_ value: Any?) -> [UInt8] {
-    if let typedData = value as? FlutterStandardTypedData { return Array(typedData.data) }
-    if let data = value as? Data { return Array(data) }
-    if let data = value as? NSData { return Array(data as Data) }
-    guard let list = value as? [Any] else { return [] }
-    return list.compactMap { item in
-      if let number = item as? NSNumber { return number.uint8Value }
-      if let int = item as? Int { return UInt8(truncatingIfNeeded: int) }
+  private func gattServiceByteValuesAreValid(_ service: [String: Any]) -> Bool {
+    let characteristics = service["characteristics"] as? [[String: Any]] ?? []
+    return characteristics.allSatisfy { characteristic in
+      guard byteArray(characteristic["value"]) != nil else { return false }
+      let descriptors = characteristic["descriptors"] as? [[String: Any]] ?? []
+      return descriptors.allSatisfy { byteArray($0["value"]) != nil }
+    }
+  }
+
+  private func nonEmptyString(_ value: Any?) -> String? {
+    guard let string = value as? String else { return nil }
+    let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.isEmpty ? nil : trimmed
+  }
+
+  private func nonNegativeInteger(_ value: Any?) -> Int? {
+    guard !(value is Bool), let number = value as? NSNumber else { return nil }
+    let doubleValue = number.doubleValue
+    guard doubleValue.isFinite,
+      doubleValue >= 0,
+      doubleValue.rounded(.towardZero) == doubleValue,
+      doubleValue <= Double(Int.max)
+    else {
       return nil
     }
+    return Int(doubleValue)
+  }
+
+  private func isNullValue(_ value: Any?) -> Bool {
+    return value == nil || value is NSNull
+  }
+
+  private func bluetoothUuidList(_ value: Any?) -> [CBUUID]? {
+    if isNullValue(value) { return [] }
+    guard let values = value as? [Any] else { return nil }
+    var uuids: [CBUUID] = []
+    for value in values {
+      guard let string = nonEmptyString(value) else { return nil }
+      let compact = string.replacingOccurrences(of: "-", with: "")
+      let hexadecimalDigits = CharacterSet(charactersIn: "0123456789abcdefABCDEF")
+      guard [4, 8, 32].contains(compact.count),
+        compact.unicodeScalars.allSatisfy({ hexadecimalDigits.contains($0) })
+      else {
+        return nil
+      }
+      uuids.append(CBUUID(string: string))
+    }
+    return uuids
+  }
+
+  private func byteArray(_ value: Any?) -> [UInt8]? {
+    guard let typedData = value as? FlutterStandardTypedData else { return nil }
+    return Array(typedData.data)
   }
 
   private func byteList(_ data: Data?) -> FlutterStandardTypedData {
@@ -1174,6 +1532,24 @@ public class FlutterBluetoothPlugin: NSObject, FlutterPlugin, FlutterStreamHandl
 
   private func normalizedUuid(_ uuid: String) -> String {
     return CBUUID(string: uuid).uuidString.uppercased()
+  }
+}
+
+private final class PendingOperation {
+  let result: FlutterResult
+  var timer: Timer?
+  private var isCompleted = false
+
+  init(result: @escaping FlutterResult) {
+    self.result = result
+  }
+
+  func complete(_ value: Any?) {
+    guard !isCompleted else { return }
+    isCompleted = true
+    timer?.invalidate()
+    timer = nil
+    result(value)
   }
 }
 

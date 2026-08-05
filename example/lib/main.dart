@@ -106,7 +106,7 @@ class _BluetoothTesterPageState extends State<BluetoothTesterPage> {
   void initState() {
     super.initState();
     _subscriptions = <StreamSubscription<dynamic>>[
-      _bluetooth.adapterState.listen((BluetoothAdapterState state) {
+      _bluetooth.adapterStateChanges.listen((BluetoothAdapterState state) {
         if (!mounted) return;
         setState(() => _adapterState = state);
         _addLog('适配器状态：${_adapterStateLabel(state)}');
@@ -115,15 +115,21 @@ class _BluetoothTesterPageState extends State<BluetoothTesterPage> {
         if (!mounted) return;
         setState(() => _scanResults[result.device.id] = result);
       }),
-      _bluetooth.connectionState.listen((BluetoothConnectionStateEvent event) {
+      _bluetooth.scanErrors.listen((BluetoothScanError error) {
+        if (!mounted) return;
+        _addLog('扫描失败 ${error.code}：${error.message ?? '未知错误'}');
+      }),
+      _bluetooth.connectionStateChanges.listen((
+        BluetoothConnectionStateEvent event,
+      ) {
         if (!mounted) return;
         if (_activeDevice?.id == event.deviceId) {
           setState(() => _connectionState = event.state);
         }
         _addLog('连接 ${event.deviceId}：${_connectionStateLabel(event.state)}');
       }),
-      _bluetooth.characteristicValues.listen((
-        BluetoothCharacteristicValue value,
+      _bluetooth.characteristicValueEvents.listen((
+        BluetoothCharacteristicValueEvent value,
       ) {
         if (!mounted) return;
         setState(() => _lastCharacteristicValue = value.value);
@@ -131,7 +137,9 @@ class _BluetoothTesterPageState extends State<BluetoothTesterPage> {
           '特征值 ${value.characteristicUuid}：${_bytesPreview(value.value)}',
         );
       }),
-      _bluetooth.descriptorValues.listen((BluetoothDescriptorValue value) {
+      _bluetooth.descriptorValueEvents.listen((
+        BluetoothDescriptorValueEvent value,
+      ) {
         if (!mounted) return;
         setState(() => _lastDescriptorValue = value.value);
         _addLog('描述符 ${value.descriptorUuid}：${_bytesPreview(value.value)}');
@@ -146,11 +154,11 @@ class _BluetoothTesterPageState extends State<BluetoothTesterPage> {
         setState(() => _lastMtu = event.mtu);
         _addLog('MTU ${event.deviceId}：${event.mtu}');
       }),
-      _bluetooth.bondState.listen((BluetoothBondStateEvent event) {
+      _bluetooth.bondStateChanges.listen((BluetoothBondStateEvent event) {
         if (!mounted) return;
         _addLog('绑定 ${event.deviceId}：${_bondStateLabel(event.state)}');
       }),
-      _bluetooth.advertisingState.listen((
+      _bluetooth.advertisingStateChanges.listen((
         BluetoothAdvertisingStateEvent event,
       ) {
         if (!mounted) return;
@@ -159,10 +167,10 @@ class _BluetoothTesterPageState extends State<BluetoothTesterPage> {
           '广播：${event.isAdvertising ? '开启' : '关闭'} ${event.message ?? ''}',
         );
       }),
-      _bluetooth.gattServerRequests.listen((BluetoothGattServerRequest event) {
+      _bluetooth.gattServerEvents.listen((BluetoothGattServerEvent event) {
         if (!mounted) return;
         _addLog(
-          'GATT 服务端 ${event.event}：${event.deviceId} ${event.characteristicUuid ?? event.serviceUuid ?? ''}',
+          'GATT 服务端 ${event.type.name}：${event.deviceId ?? '本地'} ${event.characteristicUuid ?? event.serviceUuid ?? ''}',
         );
       }),
       _bluetooth.phyUpdates.listen((BluetoothPhyEvent event) {
@@ -172,14 +180,14 @@ class _BluetoothTesterPageState extends State<BluetoothTesterPage> {
           'PHY ${event.deviceId}：发送=${_phyLabel(event.txPhy)} 接收=${_phyLabel(event.rxPhy)}',
         );
       }),
-      _bluetooth.classicConnectionState.listen((
+      _bluetooth.classicConnectionStateChanges.listen((
         BluetoothClassicConnectionEvent event,
       ) {
         if (!mounted) return;
         setState(() => _classicState = event.state);
         _addLog('经典蓝牙 ${event.deviceId}：${_connectionStateLabel(event.state)}');
       }),
-      _bluetooth.classicData.listen((BluetoothClassicDataEvent event) {
+      _bluetooth.classicDataEvents.listen((BluetoothClassicDataEvent event) {
         if (!mounted) return;
         _addLog('经典蓝牙数据 ${event.deviceId}：${_bytesPreview(event.value)}');
       }),
@@ -442,7 +450,9 @@ class _BluetoothTesterPageState extends State<BluetoothTesterPage> {
         for (final BluetoothDevice device in _connectedDevices)
           CupertinoListTile(
             title: Text(_deviceTitle(device)),
-            subtitle: Text('${device.id} · ${_deviceTypeLabel(device.type)}'),
+            subtitle: Text(
+              '${device.id} · ${_deviceTypeLabel(device.deviceType)}',
+            ),
             leading: const Icon(CupertinoIcons.checkmark_circle),
             trailing: CupertinoButton(
               padding: EdgeInsets.zero,
@@ -561,29 +571,33 @@ class _BluetoothTesterPageState extends State<BluetoothTesterPage> {
         for (final BluetoothDevice device in _bondedDevices)
           CupertinoListTile(
             title: Text(_deviceTitle(device)),
-            subtitle: Text('已绑定 · ${_deviceTypeLabel(device.type)}'),
+            subtitle: Text('已绑定 · ${_deviceTypeLabel(device.deviceType)}'),
             leading: const Icon(CupertinoIcons.link_circle),
             trailing: CupertinoButton(
               padding: EdgeInsets.zero,
               child: const Text('连接'),
-              onPressed: () => _connect(device),
+              onPressed: () => _selectDeviceForConnection(device),
             ),
           ),
         for (final BluetoothScanResult result in results)
           CupertinoListTile(
             title: Text(_deviceTitle(result.device)),
             subtitle: Text(
-              '${_deviceTypeLabel(result.device.type)} · RSSI ${result.rssi} · ${result.device.id}',
+              '${_deviceTypeLabel(result.device.deviceType)} · RSSI ${result.rssi} · ${result.device.id}',
             ),
             leading: Icon(
-              result.device.type == 'classic'
+              result.device.deviceType == BluetoothDeviceType.classic
                   ? CupertinoIcons.device_phone_portrait
                   : CupertinoIcons.bluetooth,
             ),
             trailing: CupertinoButton(
               padding: EdgeInsets.zero,
-              child: const Text('连接'),
-              onPressed: () => _connect(result.device),
+              child: Text(
+                result.device.deviceType == BluetoothDeviceType.classic
+                    ? '选择'
+                    : '连接',
+              ),
+              onPressed: () => _selectDeviceForConnection(result.device),
             ),
           ),
       ],
@@ -1028,7 +1042,8 @@ class _BluetoothTesterPageState extends State<BluetoothTesterPage> {
   Future<void> _readPlatformState() async {
     final String version = await _bluetooth.getPlatformVersion() ?? '未知平台';
     final bool supported = await _bluetooth.isSupported();
-    final bool peripheralSupported = await _bluetooth.isPeripheralSupported();
+    final bool peripheralSupported = await _bluetooth
+        .isPeripheralModeSupported();
     final BluetoothAdapterState state = await _bluetooth.getAdapterState();
     final bool scanning = await _bluetooth.isScanning();
     final BluetoothAdapterInfo adapterInfo = await _bluetooth.getAdapterInfo();
@@ -1159,6 +1174,15 @@ class _BluetoothTesterPageState extends State<BluetoothTesterPage> {
     });
   }
 
+  Future<void> _selectDeviceForConnection(BluetoothDevice device) async {
+    if (device.deviceType == BluetoothDeviceType.classic) {
+      setState(() => _activeDevice = device);
+      _addLog('已选择经典蓝牙设备 ${device.name ?? device.id}，请使用 RFCOMM 连接。');
+      return;
+    }
+    await _connect(device);
+  }
+
   Future<void> _refreshConnectionState() async {
     final BluetoothDevice? device = _activeDevice;
     if (device == null) return;
@@ -1234,15 +1258,15 @@ class _BluetoothTesterPageState extends State<BluetoothTesterPage> {
     });
   }
 
-  Future<void> _setNotification(bool enable) async {
+  Future<void> _setNotification(bool enabled) async {
     final CharacteristicTarget? target = _characteristicTarget();
     if (target == null) return;
-    await _guard(enable ? '开启通知' : '关闭通知', () async {
-      await _bluetooth.setCharacteristicNotification(
+    await _guard(enabled ? '开启通知' : '关闭通知', () async {
+      await _bluetooth.setCharacteristicNotificationsEnabled(
         deviceId: target.deviceId,
         serviceUuid: target.characteristic.serviceUuid,
         characteristicUuid: target.characteristic.uuid,
-        enable: enable,
+        enabled: enabled,
       );
     });
   }
@@ -1682,13 +1706,12 @@ class _BluetoothTesterPageState extends State<BluetoothTesterPage> {
     };
   }
 
-  String _deviceTypeLabel(String? type) {
+  String _deviceTypeLabel(BluetoothDeviceType type) {
     return switch (type) {
-      null || '' => '未知',
-      'ble' => 'BLE',
-      'classic' => '经典',
-      'dual' => '双模式',
-      _ => type,
+      BluetoothDeviceType.unknown => '未知',
+      BluetoothDeviceType.ble => 'BLE',
+      BluetoothDeviceType.classic => '经典',
+      BluetoothDeviceType.dual => '双模式',
     };
   }
 

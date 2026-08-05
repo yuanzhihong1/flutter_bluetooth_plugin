@@ -33,7 +33,7 @@ class FakeBluetoothPlatform extends FlutterBluetoothPluginPlatform {
   Future<bool> setAdapterName(String name) async => true;
 
   @override
-  Future<bool> isPeripheralSupported() async => true;
+  Future<bool> isPeripheralModeSupported() async => true;
 
   @override
   Future<Map<String, BluetoothPermissionStatus>> checkPermissions() async {
@@ -67,7 +67,7 @@ class FakeBluetoothPlatform extends FlutterBluetoothPluginPlatform {
   }
 
   @override
-  Stream<BluetoothAdapterState> get adapterState {
+  Stream<BluetoothAdapterState> get adapterStateChanges {
     return const Stream<BluetoothAdapterState>.empty();
   }
 
@@ -77,18 +77,18 @@ class FakeBluetoothPlatform extends FlutterBluetoothPluginPlatform {
   }
 
   @override
-  Stream<BluetoothConnectionStateEvent> get connectionState {
+  Stream<BluetoothConnectionStateEvent> get connectionStateChanges {
     return const Stream<BluetoothConnectionStateEvent>.empty();
   }
 
   @override
-  Stream<BluetoothCharacteristicValue> get characteristicValues {
-    return const Stream<BluetoothCharacteristicValue>.empty();
+  Stream<BluetoothCharacteristicValueEvent> get characteristicValueEvents {
+    return const Stream<BluetoothCharacteristicValueEvent>.empty();
   }
 
   @override
-  Stream<BluetoothDescriptorValue> get descriptorValues {
-    return const Stream<BluetoothDescriptorValue>.empty();
+  Stream<BluetoothDescriptorValueEvent> get descriptorValueEvents {
+    return const Stream<BluetoothDescriptorValueEvent>.empty();
   }
 
   @override
@@ -102,18 +102,18 @@ class FakeBluetoothPlatform extends FlutterBluetoothPluginPlatform {
   }
 
   @override
-  Stream<BluetoothBondStateEvent> get bondState {
+  Stream<BluetoothBondStateEvent> get bondStateChanges {
     return const Stream<BluetoothBondStateEvent>.empty();
   }
 
   @override
-  Stream<BluetoothAdvertisingStateEvent> get advertisingState {
+  Stream<BluetoothAdvertisingStateEvent> get advertisingStateChanges {
     return const Stream<BluetoothAdvertisingStateEvent>.empty();
   }
 
   @override
-  Stream<BluetoothGattServerRequest> get gattServerRequests {
-    return const Stream<BluetoothGattServerRequest>.empty();
+  Stream<BluetoothGattServerEvent> get gattServerEvents {
+    return const Stream<BluetoothGattServerEvent>.empty();
   }
 
   @override
@@ -122,12 +122,12 @@ class FakeBluetoothPlatform extends FlutterBluetoothPluginPlatform {
   }
 
   @override
-  Stream<BluetoothClassicConnectionEvent> get classicConnectionState {
+  Stream<BluetoothClassicConnectionEvent> get classicConnectionStateChanges {
     return const Stream<BluetoothClassicConnectionEvent>.empty();
   }
 
   @override
-  Stream<BluetoothClassicDataEvent> get classicData {
+  Stream<BluetoothClassicDataEvent> get classicDataEvents {
     return const Stream<BluetoothClassicDataEvent>.empty();
   }
 }

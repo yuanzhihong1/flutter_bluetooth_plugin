@@ -78,8 +78,12 @@ Add the package to your app:
 
 ```yaml
 dependencies:
-  flutter_bluetooth_plugin: ^2.0.0
+  flutter_bluetooth_plugin: ^3.0.0
 ```
+
+Version 3 keeps the package constraints from version 2: Dart 3.4 or newer and
+Flutter 3.3 or newer. Because Flutter bundles Dart, Flutter 3.22 is the first
+stable Flutter release that includes Dart 3.4.
 
 Import the public API:
 
@@ -258,15 +262,15 @@ await bluetooth.writeCharacteristic(
   writeType: BluetoothWriteType.withResponse,
 );
 
-final notifySub = bluetooth.characteristicValues.listen((event) {
+final notifySub = bluetooth.characteristicValueEvents.listen((event) {
   print('${event.characteristicUuid}: ${event.value}');
 });
 
-await bluetooth.setCharacteristicNotification(
+await bluetooth.setCharacteristicNotificationsEnabled(
   deviceId: deviceId,
   serviceUuid: service.uuid,
   characteristicUuid: characteristic.uuid,
-  enable: true,
+  enabled: true,
 );
 ```
 
@@ -291,8 +295,9 @@ await bluetooth.writeDescriptor(
 );
 ```
 
-For notification subscription, prefer `setCharacteristicNotification()` over
-writing the CCCD directly, especially on Web.
+For notification subscription, prefer
+`setCharacteristicNotificationsEnabled()` over writing the CCCD directly,
+especially on Web.
 
 ### RSSI, MTU, maximum write length, and PHY
 
@@ -334,7 +339,7 @@ are implemented on Android and Linux.
 const serviceUuid = '0000fff0-0000-1000-8000-00805f9b34fb';
 const characteristicUuid = '0000fff1-0000-1000-8000-00805f9b34fb';
 
-if (await bluetooth.isPeripheralSupported()) {
+if (await bluetooth.isPeripheralModeSupported()) {
   await bluetooth.setGattServerServices(
     <BluetoothGattService>[
       BluetoothGattService(
@@ -372,8 +377,8 @@ if (await bluetooth.isPeripheralSupported()) {
   );
 }
 
-final serverSub = bluetooth.gattServerRequests.listen((event) {
-  print('${event.event} from ${event.deviceId}: ${event.value}');
+final serverSub = bluetooth.gattServerEvents.listen((event) {
+  print('${event.type.name} from ${event.deviceId ?? 'local'}: ${event.value}');
 });
 ```
 
@@ -411,11 +416,11 @@ await bluetooth.connectClassic(
   timeout: const Duration(seconds: 15),
 );
 
-final classicStateSub = bluetooth.classicConnectionState.listen((event) {
+final classicStateSub = bluetooth.classicConnectionStateChanges.listen((event) {
   print('${event.deviceId}: ${event.state} ${event.error ?? ''}');
 });
 
-final classicDataSub = bluetooth.classicData.listen((event) {
+final classicDataSub = bluetooth.classicDataEvents.listen((event) {
   print('Classic ${event.deviceId}: ${event.value}');
 });
 
@@ -431,7 +436,7 @@ await bluetooth.writeClassic(macAddress, Uint8List.fromList(<int>[1, 2, 3]));
 | `getPlatformVersion()` | Returns a platform version string. | Android/iOS/macOS/Linux/Windows/Web all return platform-specific text. |
 | `isSupported()` | Checks whether Bluetooth is available. | Web also requires secure context and Web Bluetooth support. |
 | `getAdapterState()` | Reads `unknown`, `unsupported`, `unauthorized`, `poweredOff`, `poweredOn`, `resetting`, `turningOn`, or `turningOff`. | Linux maps BlueZ `Powered`; Web maps browser availability. |
-| `adapterState` | Emits adapter state changes. | Linux and Web send an initial mapped state when possible. |
+| `adapterStateChanges` | Emits adapter state changes. | Linux and Web send an initial mapped state when possible. |
 | `getAdapterInfo()` | Returns name/address when public plus capability flags. | Android exposes the richest capability set; Apple/Web hide hardware addresses. |
 | `isScanning()` | Reports whether scanning/discovery is active. | Android includes BLE and Classic discovery; Web means chooser is open. |
 | `setAdapterName(name)` | Attempts to change the local adapter alias/name. | Android and Linux only; other platforms return `false`. |
@@ -447,6 +452,7 @@ await bluetooth.writeClassic(macAddress, Uint8List.fromList(<int>[1, 2, 3]));
 | `startScan(serviceUuids, timeout, allowDuplicates, scanMode)` | Starts BLE scan, Classic discovery, or Web chooser. | Empty `serviceUuids` means no BLE filter; best for diagnostics. |
 | `stopScan()` | Stops active scan/discovery. | Web cannot close the native chooser, but clears local selecting state. |
 | `scanResults` | Emits `BluetoothScanResult`. | Subscribe before `startScan()` to avoid missing early results. |
+| `scanErrors` | Emits asynchronous `BluetoothScanError` failures. | Android and Windows can report failures after `startScan()` returns. |
 | `getBondedDevices()` | Lists paired/bonded devices. | Android/Linux are most complete; Apple has no public paired list. |
 | `getConnectedDevices(serviceUuids)` | Lists connected devices. | iOS/macOS/Web should usually pass target service UUIDs. |
 | `getDevice(deviceId)` | Looks up one known device. | Device IDs are platform-specific; keep IDs from scan results. |
@@ -458,16 +464,16 @@ await bluetooth.writeClassic(macAddress, Uint8List.fromList(<int>[1, 2, 3]));
 | --- | --- | --- |
 | `connect(deviceId, autoConnect, timeout)` | Opens a BLE GATT connection. | `autoConnect` is Android-only; Web device must be chooser-authorized. |
 | `disconnect(deviceId)` | Closes the BLE connection. | Android treats not-connected as success; Apple may report unknown device errors. |
-| `getConnectionState(deviceId)` | Reads current connection state. | Pair with the `connectionState` stream for UI. |
-| `connectionState` | Emits `BluetoothConnectionStateEvent`. | Android events may include native GATT status. |
+| `getConnectionState(deviceId)` | Reads current connection state. | Pair with the `connectionStateChanges` stream for UI. |
+| `connectionStateChanges` | Emits `BluetoothConnectionStateEvent`. | Android events may include native GATT status. |
 | `discoverServices(deviceId)` | Discovers GATT services/characteristics/descriptors. | Web can discover only services authorized during chooser selection. |
 | `readCharacteristic(...)` | Reads a characteristic value. | Requires a connected device and service/characteristic UUIDs. |
 | `writeCharacteristic(..., writeType)` | Writes a characteristic value. | `withResponse` is safest; `withoutResponse` is faster when supported. |
-| `setCharacteristicNotification(..., enable)` | Subscribes/unsubscribes notifications or indications. | Uses native subscription APIs; prefer this over manual CCCD writes. |
-| `characteristicValues` | Emits notification/indication/read value events. | Stream payload is `BluetoothCharacteristicValue`. |
+| `setCharacteristicNotificationsEnabled(..., enabled)` | Subscribes/unsubscribes notifications or indications. | Uses native subscription APIs; prefer this over manual CCCD writes. |
+| `characteristicValueEvents` | Emits notification/indication/read value events. | Stream payload is `BluetoothCharacteristicValueEvent`. |
 | `readDescriptor(...)` | Reads a descriptor value. | Web requires authorized parent service. |
 | `writeDescriptor(...)` | Writes a descriptor value. | Web does not allow direct CCCD notification subscription writes. |
-| `descriptorValues` | Emits descriptor read/write value events. | Useful for diagnostics. |
+| `descriptorValueEvents` | Emits descriptor read/write value events. | Useful for diagnostics. |
 
 ### Link diagnostics and Android BLE extras
 
@@ -484,21 +490,21 @@ await bluetooth.writeClassic(macAddress, Uint8List.fromList(<int>[1, 2, 3]));
 | `requestConnectionPriority(deviceId, priority)` | Requests `balanced`, `high`, or `lowPower` connection priority. | Android only; other platforms return `false`. |
 | `createBond(deviceId)` | Starts pairing/bonding. | Android and Linux. |
 | `removeBond(deviceId)` | Removes pairing/bonding. | Android and Linux. |
-| `bondState` | Emits bond state events. | Android/Linux only. |
+| `bondStateChanges` | Emits bond state events. | Android/Linux only. |
 
 ### Peripheral, local GATT server, and advertising
 
 | API | Purpose | Platform notes |
 | --- | --- | --- |
-| `isPeripheralSupported()` | Checks local peripheral/advertising support. | Android/iOS/macOS can support it; Linux/Windows/Web return `false`. |
+| `isPeripheralModeSupported()` | Checks local peripheral/advertising support. | Android/iOS/macOS can support it; Linux/Windows/Web return `false`. |
 | `setGattServerServices(services)` | Registers local GATT services. | Android/iOS/macOS only. |
 | `clearGattServerServices()` | Removes local GATT services. | No-op where unsupported. |
 | `startAdvertising(advertisementData, scanResponse, settings)` | Starts BLE advertising. | Android supports the most fields; iOS/macOS use local name and service UUIDs. |
 | `stopAdvertising()` | Stops BLE advertising. | No-op where unsupported. |
-| `advertisingState` | Emits advertising started/stopped/error events. | Android includes error codes when available. |
+| `advertisingStateChanges` | Emits advertising started/stopped/error events. | Android includes error codes when available. |
 | `updateLocalCharacteristicValue(...)` | Updates the cached local characteristic value. | Use before read responses or before notify. |
 | `notifyGattServerCharacteristic(..., confirm)` | Sends notification or indication from the local server. | Android can target a device and confirm indications; iOS/macOS notify subscribed centrals. |
-| `gattServerRequests` | Emits local server events. | Read/write/subscription events on Android/iOS/macOS. |
+| `gattServerEvents` | Emits local server events. | Read/write/subscription events on Android/iOS/macOS. |
 
 ### Android Classic RFCOMM
 
@@ -509,8 +515,8 @@ await bluetooth.writeClassic(macAddress, Uint8List.fromList(<int>[1, 2, 3]));
 | `stopClassicServer()` | Stops the RFCOMM server socket. | No-op where unsupported. |
 | `disconnectClassic(deviceId)` | Disconnects a Classic RFCOMM connection. | Android only. |
 | `writeClassic(deviceId, value)` | Writes bytes to an RFCOMM connection. | Android only. |
-| `classicConnectionState` | Emits Classic connection state events. | Android only. |
-| `classicData` | Emits received RFCOMM bytes. | Android only. |
+| `classicConnectionStateChanges` | Emits Classic connection state events. | Android only. |
+| `classicDataEvents` | Emits received RFCOMM bytes. | Android only. |
 
 ## Models and enums
 
@@ -521,6 +527,7 @@ await bluetooth.writeClassic(macAddress, Uint8List.fromList(<int>[1, 2, 3]));
 - `BluetoothPermissionStatus`: `unknown`, `notDetermined`, `granted`, `denied`,
   `restricted`, `permanentlyDenied`, `notApplicable`.
 - `BluetoothScanMode`: `ble`, `classic`, `dual`.
+- `BluetoothDeviceType`: `unknown`, `ble`, `classic`, `dual`.
 - `BluetoothConnectionState`: `disconnected`, `connecting`, `connected`,
   `disconnecting`, `unknown`.
 - `BluetoothBondState`: `none`, `bonding`, `bonded`, `unknown`.
@@ -534,8 +541,8 @@ await bluetooth.writeClassic(macAddress, Uint8List.fromList(<int>[1, 2, 3]));
 
 - `BluetoothAdapterInfo`: adapter support, state, name, address, BLE support,
   Android capability flags, discovery state, and raw platform fields.
-- `BluetoothDevice`: `id`, `name`, `address`, `type`, `isConnected`,
-  `isBonded`, and `raw` fields.
+- `BluetoothDevice`: `id`, `name`, `address`, typed `deviceType`,
+  `isConnected`, `isBonded`, and `raw` fields.
 - `BluetoothScanResult`: device, RSSI, local name, service UUIDs, manufacturer
   data, service data, TX power, connectable flag, and raw fields.
 - `BluetoothGattService`: service UUID, primary flag, included services, and
@@ -553,13 +560,14 @@ await bluetooth.writeClassic(macAddress, Uint8List.fromList(<int>[1, 2, 3]));
 ### Event models
 
 - `BluetoothConnectionStateEvent`
-- `BluetoothCharacteristicValue`
-- `BluetoothDescriptorValue`
+- `BluetoothScanError`
+- `BluetoothCharacteristicValueEvent`
+- `BluetoothDescriptorValueEvent`
 - `BluetoothRssiEvent`
 - `BluetoothMtuEvent`
 - `BluetoothBondStateEvent`
 - `BluetoothAdvertisingStateEvent`
-- `BluetoothGattServerRequest`
+- `BluetoothGattServerEvent`
 - `BluetoothPhyEvent`
 - `BluetoothClassicConnectionEvent`
 - `BluetoothClassicDataEvent`
@@ -573,6 +581,7 @@ corresponding `unknown` value when input is missing or unrecognized:
 - `bluetoothPermissionStatusFromString(value)`
 - `bluetoothConnectionStateFromString(value)`
 - `bluetoothBondStateFromString(value)`
+- `bluetoothDeviceTypeFromString(value)`
 - `bluetoothPhyFromString(value)`
 
 ## Platform notes
@@ -639,9 +648,9 @@ access.
 ### Notifications do not arrive
 
 - Check that the characteristic properties include `notify` or `indicate`.
-- Use `setCharacteristicNotification(..., enable: true)` instead of manually
-  writing the CCCD.
-- Keep the stream subscription alive for `characteristicValues`.
+- Use `setCharacteristicNotificationsEnabled(..., enabled: true)` instead of
+  manually writing the CCCD.
+- Keep the stream subscription alive for `characteristicValueEvents`.
 - Some devices require pairing/bonding before encrypted notifications work.
 
 ### Advertising fails on Android

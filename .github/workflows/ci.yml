@@ -1,0 +1,131 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  FLUTTER_VERSION: 3.44.1
+
+jobs:
+  minimum-toolchain:
+    name: Test minimum compatible toolchain
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Flutter 3.22 is the first stable Flutter release that bundles Dart 3.4.
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.22.3
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: dart format --output=none --set-exit-if-changed lib test
+      - run: flutter analyze
+      - run: flutter test --no-pub
+
+  quality:
+    name: Analyze and test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter pub get
+        working-directory: example
+      - run: dart format --output=none --set-exit-if-changed lib test example/lib example/test example/integration_test
+      - run: flutter analyze
+      - run: flutter test --no-pub
+      - run: flutter test --no-pub
+        working-directory: example
+      - run: dart pub publish --dry-run
+
+  android-and-web:
+    name: Build Android and Web
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter pub get
+        working-directory: example
+      - run: ./gradlew :flutter_bluetooth_plugin:testDebugUnitTest
+        working-directory: example/android
+      - run: flutter build apk --debug --no-pub
+        working-directory: example
+      - run: flutter build web --debug --no-pub
+        working-directory: example
+
+  linux:
+    name: Build Linux
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update
+      - run: sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - run: flutter config --enable-linux-desktop
+      - run: flutter pub get
+      - run: flutter pub get
+        working-directory: example
+      - run: flutter build linux --debug --no-pub
+        working-directory: example
+      - run: build/linux/x64/debug/plugins/flutter_bluetooth_plugin/flutter_bluetooth_plugin_test
+        working-directory: example
+
+  windows:
+    name: Build Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - run: flutter config --enable-windows-desktop
+      - run: flutter pub get
+      - run: flutter pub get
+        working-directory: example
+      - run: flutter build windows --debug --no-pub
+        working-directory: example
+      - name: Run Windows native tests
+        shell: pwsh
+        working-directory: example
+        run: |
+          $test = Get-ChildItem build/windows/x64 -Recurse -Filter flutter_bluetooth_plugin_test.exe | Select-Object -First 1
+          if (-not $test) {
+            throw 'Windows plugin test executable was not built.'
+          }
+          & $test.FullName
+
+  apple:
+    name: Build iOS and macOS
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - run: flutter config --enable-ios --enable-macos-desktop
+      - run: flutter pub get
+      - run: flutter pub get
+        working-directory: example
+      - run: flutter build ios --simulator --debug --no-pub
+        working-directory: example
+      - run: flutter build macos --debug --no-pub
+        working-directory: example

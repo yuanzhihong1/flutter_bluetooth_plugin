@@ -2,6 +2,7 @@ import 'dart:typed_data';
 
 import 'flutter_bluetooth_plugin_models.dart';
 import 'flutter_bluetooth_plugin_platform_interface.dart';
+import 'src/flutter_bluetooth_plugin_validation.dart';
 
 export 'flutter_bluetooth_plugin_models.dart';
 
@@ -78,6 +79,7 @@ class FlutterBluetoothPlugin {
   /// Adapter `Alias`；iOS/macOS/Windows/Web 返回 `false`。Android 12+ 需要
   /// `BLUETOOTH_CONNECT` 权限。
   Future<bool> setAdapterName(String name) {
+    BluetoothArgumentValidator.nonEmpty(name, 'name');
     return _platform.setAdapterName(name);
   }
 
@@ -86,7 +88,8 @@ class FlutterBluetoothPlugin {
   /// 无参数。Android/iOS/macOS 会推送系统状态变化；Linux 监听 BlueZ Adapter
   /// `PropertiesChanged` 并在订阅时先发送当前状态；Web 先发送当前 availability 映射状态，
   /// 并在浏览器 availabilitychanged 时更新。建议用它驱动 UI，而不是频繁轮询 [getAdapterState]。
-  Stream<BluetoothAdapterState> get adapterState => _platform.adapterState;
+  Stream<BluetoothAdapterState> get adapterStateChanges =>
+      _platform.adapterStateChanges;
 
   /// 检查蓝牙相关权限状态，不触发系统授权弹窗。
   ///
@@ -151,6 +154,8 @@ class FlutterBluetoothPlugin {
     bool allowDuplicates = false,
     BluetoothScanMode scanMode = BluetoothScanMode.ble,
   }) {
+    BluetoothArgumentValidator.nonEmptyItems(serviceUuids, 'serviceUuids');
+    BluetoothArgumentValidator.positiveTimeout(timeout, 'timeout');
     return _platform.startScan(
       serviceUuids: serviceUuids,
       timeout: timeout,
@@ -176,6 +181,12 @@ class FlutterBluetoothPlugin {
   /// 设备 ID；Web 每次 [startScan] 成功只返回用户选择的一条 BLE 设备结果。
   Stream<BluetoothScanResult> get scanResults => _platform.scanResults;
 
+  /// 监听异步扫描失败。
+  ///
+  /// Android 可能在 [startScan] 已返回后报告扫描失败；错误包含平台 code 和可选消息。
+  /// 其它平台当前通常保持为空流。
+  Stream<BluetoothScanError> get scanErrors => _platform.scanErrors;
+
   /// 获取已配对/已绑定设备列表。
   ///
   /// 无参数。Android 返回系统已绑定设备；iOS/macOS 没有公开配对列表，返回空列表；Web
@@ -197,6 +208,7 @@ class FlutterBluetoothPlugin {
   Future<List<BluetoothDevice>> getConnectedDevices({
     List<String> serviceUuids = const <String>[],
   }) {
+    BluetoothArgumentValidator.nonEmptyItems(serviceUuids, 'serviceUuids');
     return _platform.getConnectedDevices(serviceUuids: serviceUuids);
   }
 
@@ -207,6 +219,7 @@ class FlutterBluetoothPlugin {
   ///   Address 或 DBus object path；Windows 通常是 12 位蓝牙地址或 WinRT DeviceId；
   ///   iOS/macOS 是 CoreBluetooth peripheral UUID，Web 是浏览器为当前站点生成的设备 ID；通常来自扫描结果。
   Future<BluetoothDevice?> getDevice(String deviceId) {
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
     return _platform.getDevice(deviceId);
   }
 
@@ -217,6 +230,7 @@ class FlutterBluetoothPlugin {
   ///   Linux/Windows 可使用扫描得到的蓝牙地址或平台原生 ID；iOS/macOS 只能返回当前已扫描
   ///   或已记住的外设；Web 只能返回当前站点已授权或本页已选择设备。
   Future<List<BluetoothDevice>> getDevices(List<String> deviceIds) {
+    BluetoothArgumentValidator.nonEmptyItems(deviceIds, 'deviceIds');
     return _platform.getDevices(deviceIds);
   }
 
@@ -236,6 +250,8 @@ class FlutterBluetoothPlugin {
     bool autoConnect = false,
     Duration? timeout,
   }) {
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
+    BluetoothArgumentValidator.positiveTimeout(timeout, 'timeout');
     return _platform.connect(
       deviceId,
       autoConnect: autoConnect,
@@ -248,14 +264,16 @@ class FlutterBluetoothPlugin {
   /// 参数：
   /// - [deviceId]：设备标识，无默认值。未连接时 Android 会视为成功；iOS/macOS 找不到设备时会返回错误。
   Future<void> disconnect(String deviceId) {
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
     return _platform.disconnect(deviceId);
   }
 
   /// 获取指定设备当前 BLE 连接状态。
   ///
   /// 参数：
-  /// - [deviceId]：设备标识，无默认值。建议结合 [connectionState] 监听状态变化。
+  /// - [deviceId]：设备标识，无默认值。建议结合 [connectionStateChanges] 监听状态变化。
   Future<BluetoothConnectionState> getConnectionState(String deviceId) {
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
     return _platform.getConnectionState(deviceId);
   }
 
@@ -263,8 +281,8 @@ class FlutterBluetoothPlugin {
   ///
   /// 无参数。事件中包含 [BluetoothConnectionStateEvent.deviceId] 和状态；Linux 由 BlueZ
   /// Device `Connected` 变化触发；Android 还可能包含原生 GATT 状态码。
-  Stream<BluetoothConnectionStateEvent> get connectionState =>
-      _platform.connectionState;
+  Stream<BluetoothConnectionStateEvent> get connectionStateChanges =>
+      _platform.connectionStateChanges;
 
   /// 发现指定 BLE 设备的 GATT 服务。
   ///
@@ -273,6 +291,7 @@ class FlutterBluetoothPlugin {
   ///   Linux 从 BlueZ ObjectManager 读取已解析的 GATT 层级；Web 只能发现设备选择时已授权的服务，
   ///   建议在 [startScan] 传入目标 [serviceUuids]。
   Future<List<BluetoothGattService>> discoverServices(String deviceId) {
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
     return _platform.discoverServices(deviceId);
   }
 
@@ -288,6 +307,12 @@ class FlutterBluetoothPlugin {
     required String serviceUuid,
     required String characteristicUuid,
   }) {
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
+    BluetoothArgumentValidator.nonEmpty(serviceUuid, 'serviceUuid');
+    BluetoothArgumentValidator.nonEmpty(
+      characteristicUuid,
+      'characteristicUuid',
+    );
     return _platform.readCharacteristic(
       deviceId: deviceId,
       serviceUuid: serviceUuid,
@@ -314,6 +339,12 @@ class FlutterBluetoothPlugin {
     required Uint8List value,
     BluetoothWriteType writeType = BluetoothWriteType.withResponse,
   }) {
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
+    BluetoothArgumentValidator.nonEmpty(serviceUuid, 'serviceUuid');
+    BluetoothArgumentValidator.nonEmpty(
+      characteristicUuid,
+      'characteristicUuid',
+    );
     return _platform.writeCharacteristic(
       deviceId: deviceId,
       serviceUuid: serviceUuid,
@@ -329,32 +360,37 @@ class FlutterBluetoothPlugin {
   /// - [deviceId]：已连接设备标识，无默认值。
   /// - [serviceUuid]：服务 UUID，无默认值。
   /// - [characteristicUuid]：特征 UUID，无默认值。
-  /// - [enable]：`true` 开启，`false` 关闭，无默认值。
+  /// - [enabled]：`true` 开启，`false` 关闭，无默认值。
   ///
-  /// 收到的数据从 [characteristicValues] 监听。Android 会写 CCCD；iOS/macOS 使用
+  /// 收到的数据从 [characteristicValueEvents] 监听。Android 会写 CCCD；iOS/macOS 使用
   /// CoreBluetooth 的通知订阅接口；Linux 使用 BlueZ `StartNotify`/`StopNotify` 并监听
   /// `PropertiesChanged(Value)`；Windows 写入 CCCD 并监听 WinRT ValueChanged；Web 使用
   /// `startNotifications()`，不会直接写 CCCD。
-  Future<void> setCharacteristicNotification({
+  Future<void> setCharacteristicNotificationsEnabled({
     required String deviceId,
     required String serviceUuid,
     required String characteristicUuid,
-    required bool enable,
+    required bool enabled,
   }) {
-    return _platform.setCharacteristicNotification(
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
+    BluetoothArgumentValidator.nonEmpty(serviceUuid, 'serviceUuid');
+    BluetoothArgumentValidator.nonEmpty(
+      characteristicUuid,
+      'characteristicUuid',
+    );
+    return _platform.setCharacteristicNotificationsEnabled(
       deviceId: deviceId,
       serviceUuid: serviceUuid,
       characteristicUuid: characteristicUuid,
-      enable: enable,
+      enabled: enabled,
     );
   }
 
   /// 监听 GATT 特征通知、指示或读值更新。
   ///
-  /// 无参数。需要先调用 [setCharacteristicNotification] 开启订阅。
-  Stream<BluetoothCharacteristicValue> get characteristicValues {
-    return _platform.characteristicValues;
-  }
+  /// 无参数。需要先调用 [setCharacteristicNotificationsEnabled] 开启订阅。
+  Stream<BluetoothCharacteristicValueEvent> get characteristicValueEvents =>
+      _platform.characteristicValueEvents;
 
   /// 读取 GATT 描述符值。
   ///
@@ -370,6 +406,13 @@ class FlutterBluetoothPlugin {
     required String characteristicUuid,
     required String descriptorUuid,
   }) {
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
+    BluetoothArgumentValidator.nonEmpty(serviceUuid, 'serviceUuid');
+    BluetoothArgumentValidator.nonEmpty(
+      characteristicUuid,
+      'characteristicUuid',
+    );
+    BluetoothArgumentValidator.nonEmpty(descriptorUuid, 'descriptorUuid');
     return _platform.readDescriptor(
       deviceId: deviceId,
       serviceUuid: serviceUuid,
@@ -386,7 +429,7 @@ class FlutterBluetoothPlugin {
   /// - [characteristicUuid]：特征 UUID，无默认值。
   /// - [descriptorUuid]：描述符 UUID，无默认值。
   /// - [value]：要写入的字节数组，无默认值。Linux 使用 BlueZ `WriteValue`；Web 不允许通过
-  ///   CCCD 描述符写入订阅通知，请使用 [setCharacteristicNotification]。
+  ///   CCCD 描述符写入订阅通知，请使用 [setCharacteristicNotificationsEnabled]。
   Future<void> writeDescriptor({
     required String deviceId,
     required String serviceUuid,
@@ -394,6 +437,13 @@ class FlutterBluetoothPlugin {
     required String descriptorUuid,
     required Uint8List value,
   }) {
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
+    BluetoothArgumentValidator.nonEmpty(serviceUuid, 'serviceUuid');
+    BluetoothArgumentValidator.nonEmpty(
+      characteristicUuid,
+      'characteristicUuid',
+    );
+    BluetoothArgumentValidator.nonEmpty(descriptorUuid, 'descriptorUuid');
     return _platform.writeDescriptor(
       deviceId: deviceId,
       serviceUuid: serviceUuid,
@@ -406,8 +456,8 @@ class FlutterBluetoothPlugin {
   /// 监听 GATT 描述符值变化。
   ///
   /// 无参数。通常由描述符读写操作触发。
-  Stream<BluetoothDescriptorValue> get descriptorValues =>
-      _platform.descriptorValues;
+  Stream<BluetoothDescriptorValueEvent> get descriptorValueEvents =>
+      _platform.descriptorValueEvents;
 
   /// 读取远端设备 RSSI。
   ///
@@ -416,6 +466,7 @@ class FlutterBluetoothPlugin {
   ///   Web Bluetooth 不公开 RSSI，会抛出不支持错误；Linux/Windows 返回最近一次扫描缓存的
   ///   广播 RSSI，未缓存时返回 `0`。
   Future<int> readRssi(String deviceId) {
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
     return _platform.readRssi(deviceId);
   }
 
@@ -432,6 +483,8 @@ class FlutterBluetoothPlugin {
   ///   `247`；确认外设支持且追求吞吐时可尝试 `517`。iOS/macOS 不开放 MTU 协商，会忽略
   ///   [mtu] 并返回当前最大无响应写入长度；Linux/Windows/Web 返回 `0`。
   Future<int> requestMtu(String deviceId, int mtu) {
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
+    BluetoothArgumentValidator.mtu(mtu);
     return _platform.requestMtu(deviceId, mtu);
   }
 
@@ -446,6 +499,7 @@ class FlutterBluetoothPlugin {
     String deviceId, {
     bool withoutResponse = true,
   }) {
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
     return _platform.getMaximumWriteLength(
       deviceId,
       withoutResponse: withoutResponse,
@@ -476,6 +530,10 @@ class FlutterBluetoothPlugin {
     required BluetoothPhy rxPhy,
     int phyOptions = 0,
   }) {
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
+    BluetoothArgumentValidator.preferredPhy(txPhy, 'txPhy');
+    BluetoothArgumentValidator.preferredPhy(rxPhy, 'rxPhy');
+    BluetoothArgumentValidator.phyOptions(phyOptions);
     return _platform.setPreferredPhy(
       deviceId: deviceId,
       txPhy: txPhy,
@@ -490,6 +548,7 @@ class FlutterBluetoothPlugin {
   /// - [deviceId]：已连接设备标识，无默认值。Android 8.0+ 返回真实值；iOS/macOS/Linux/Windows/Web
   ///   返回 [BluetoothPhy.unknown]。
   Future<BluetoothPhyEvent> readPhy(String deviceId) {
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
     return _platform.readPhy(deviceId);
   }
 
@@ -511,6 +570,7 @@ class FlutterBluetoothPlugin {
     String deviceId,
     BluetoothConnectionPriority priority,
   ) {
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
     return _platform.requestConnectionPriority(deviceId, priority);
   }
 
@@ -520,6 +580,7 @@ class FlutterBluetoothPlugin {
   /// - [deviceId]：设备标识，无默认值。Android 使用 MAC 地址；Linux 使用 BlueZ `Pair`；
   ///   iOS/macOS/Windows/Web 不支持并返回 `false`。
   Future<bool> createBond(String deviceId) {
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
     return _platform.createBond(deviceId);
   }
 
@@ -529,21 +590,22 @@ class FlutterBluetoothPlugin {
   /// - [deviceId]：设备标识，无默认值。Android 会尝试解除绑定；Linux 使用 BlueZ
   ///   Adapter `RemoveDevice`；iOS/macOS/Windows/Web 返回 `false`。
   Future<bool> removeBond(String deviceId) {
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
     return _platform.removeBond(deviceId);
   }
 
   /// 监听配对/绑定状态变化。
   ///
   /// 无参数。当前主要由 Android/Linux 推送；iOS/macOS/Windows/Web 为空流。
-  Stream<BluetoothBondStateEvent> get bondState => _platform.bondState;
+  Stream<BluetoothBondStateEvent> get bondStateChanges =>
+      _platform.bondStateChanges;
 
   /// 判断当前平台是否支持 BLE 外设/广播模式。
   ///
   /// 无参数。Android 需要设备支持 BLE advertiser；iOS/macOS 返回支持 CoreBluetooth 外设模式；
   /// Linux/Windows 当前未实现本地 GATT Server/广播并返回 `false`；Web 返回 `false`。
-  Future<bool> isPeripheralSupported() {
-    return _platform.isPeripheralSupported();
-  }
+  Future<bool> isPeripheralModeSupported() =>
+      _platform.isPeripheralModeSupported();
 
   /// 开始 BLE 广播。
   ///
@@ -566,6 +628,17 @@ class FlutterBluetoothPlugin {
     BluetoothAdvertisingSettings settings =
         const BluetoothAdvertisingSettings(),
   }) {
+    BluetoothArgumentValidator.advertisementData(
+      advertisementData,
+      'advertisementData',
+    );
+    if (scanResponse != null) {
+      BluetoothArgumentValidator.advertisementData(
+        scanResponse,
+        'scanResponse',
+      );
+    }
+    BluetoothArgumentValidator.advertisingSettings(settings);
     return _platform.startAdvertising(
       advertisementData: advertisementData,
       scanResponse: scanResponse,
@@ -583,9 +656,8 @@ class FlutterBluetoothPlugin {
   /// 监听 BLE 广播状态。
   ///
   /// 无参数。可用于获取广播启动成功、停止或错误信息。
-  Stream<BluetoothAdvertisingStateEvent> get advertisingState {
-    return _platform.advertisingState;
-  }
+  Stream<BluetoothAdvertisingStateEvent> get advertisingStateChanges =>
+      _platform.advertisingStateChanges;
 
   /// 设置本地 GATT Server 服务列表。
   ///
@@ -593,6 +665,7 @@ class FlutterBluetoothPlugin {
   /// - [services]：要暴露的服务列表，无默认值。Android/iOS/macOS 支持；Linux/Windows/Web 不支持。
   ///   推荐先调用本方法，再调用 [startAdvertising]。
   Future<void> setGattServerServices(List<BluetoothGattService> services) {
+    BluetoothArgumentValidator.gattServices(services);
     return _platform.setGattServerServices(services);
   }
 
@@ -616,6 +689,11 @@ class FlutterBluetoothPlugin {
     required String characteristicUuid,
     required Uint8List value,
   }) {
+    BluetoothArgumentValidator.nonEmpty(serviceUuid, 'serviceUuid');
+    BluetoothArgumentValidator.nonEmpty(
+      characteristicUuid,
+      'characteristicUuid',
+    );
     return _platform.updateLocalCharacteristicValue(
       serviceUuid: serviceUuid,
       characteristicUuid: characteristicUuid,
@@ -641,6 +719,12 @@ class FlutterBluetoothPlugin {
     required Uint8List value,
     bool confirm = false,
   }) {
+    BluetoothArgumentValidator.optionalNonEmpty(deviceId, 'deviceId');
+    BluetoothArgumentValidator.nonEmpty(serviceUuid, 'serviceUuid');
+    BluetoothArgumentValidator.nonEmpty(
+      characteristicUuid,
+      'characteristicUuid',
+    );
     return _platform.notifyGattServerCharacteristic(
       deviceId: deviceId,
       serviceUuid: serviceUuid,
@@ -653,10 +737,11 @@ class FlutterBluetoothPlugin {
   /// 监听本地 GATT Server 请求和状态事件。
   ///
   /// 无参数。事件包含连接、服务添加、读写、订阅、通知发送等平台事件；Android 事件更完整，
+  /// 事件类型见 [BluetoothGattServerEventType]；连接事件还提供
+  /// [BluetoothGattServerEvent.connectionState]、`status` 和 `message`。
   /// iOS/macOS 主要包含读写和订阅事件；Linux/Windows/Web 为空流。
-  Stream<BluetoothGattServerRequest> get gattServerRequests {
-    return _platform.gattServerRequests;
-  }
+  Stream<BluetoothGattServerEvent> get gattServerEvents =>
+      _platform.gattServerEvents;
 
   /// 连接 Android Classic Bluetooth RFCOMM 设备。
   ///
@@ -677,6 +762,9 @@ class FlutterBluetoothPlugin {
     bool secure = true,
     Duration? timeout,
   }) {
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
+    BluetoothArgumentValidator.nonEmpty(serviceUuid, 'serviceUuid');
+    BluetoothArgumentValidator.positiveTimeout(timeout, 'timeout');
     return _platform.connectClassic(
       deviceId: deviceId,
       serviceUuid: serviceUuid,
@@ -699,6 +787,8 @@ class FlutterBluetoothPlugin {
     String serviceName = 'FlutterBluetoothPlugin',
     bool secure = true,
   }) {
+    BluetoothArgumentValidator.nonEmpty(serviceUuid, 'serviceUuid');
+    BluetoothArgumentValidator.nonEmpty(serviceName, 'serviceName');
     return _platform.startClassicServer(
       serviceUuid: serviceUuid,
       serviceName: serviceName,
@@ -719,6 +809,7 @@ class FlutterBluetoothPlugin {
   /// - [deviceId]：Classic 设备地址，无默认值。仅 Android 有效；iOS/macOS/Linux/Windows/Web
   ///   为空操作。
   Future<void> disconnectClassic(String deviceId) {
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
     return _platform.disconnectClassic(deviceId);
   }
 
@@ -731,20 +822,19 @@ class FlutterBluetoothPlugin {
   /// 平台差异：仅 Android 实现；iOS/macOS/Linux/Windows 会返回 `unsupported` 错误；Web
   /// 会抛出 UnsupportedError。
   Future<void> writeClassic(String deviceId, Uint8List value) {
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
     return _platform.writeClassic(deviceId, value);
   }
 
   /// 监听 Classic Bluetooth 连接状态。
   ///
   /// 无参数。仅 Android 推送事件；iOS/macOS/Linux/Windows/Web 为空流。
-  Stream<BluetoothClassicConnectionEvent> get classicConnectionState {
-    return _platform.classicConnectionState;
-  }
+  Stream<BluetoothClassicConnectionEvent> get classicConnectionStateChanges =>
+      _platform.classicConnectionStateChanges;
 
   /// 监听 Classic Bluetooth 收到的数据。
   ///
   /// 无参数。仅 Android 推送事件；iOS/macOS/Linux/Windows/Web 为空流。
-  Stream<BluetoothClassicDataEvent> get classicData {
-    return _platform.classicData;
-  }
+  Stream<BluetoothClassicDataEvent> get classicDataEvents =>
+      _platform.classicDataEvents;
 }

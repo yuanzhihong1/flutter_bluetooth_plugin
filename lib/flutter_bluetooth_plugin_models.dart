@@ -64,16 +64,32 @@ enum BluetoothPermissionStatus {
 
 /// 扫描模式。
 ///
-/// [ble] 为默认值和跨平台推荐值；[classic] 与 [dual] 的 Classic 部分仅 Android 有意义，
-/// iOS/macOS/Linux/Windows/Web 不支持 Classic Bluetooth。Linux/Windows/Web 的 [dual] 仅使用 BLE 部分。
+/// [ble] 为默认值和跨平台推荐值；Android 原生支持三种模式。Linux 将 [classic] 映射为
+/// BlueZ `bredr` transport、将 [dual] 映射为 `auto`，但这不表示支持 Classic RFCOMM/GATT。
+/// iOS/macOS/Windows/Web 仅支持 BLE 扫描。
 enum BluetoothScanMode {
   /// 仅扫描 BLE 设备，默认值，跨平台推荐。
   ble,
 
-  /// 仅扫描 Android Classic Bluetooth 设备；其它平台通常返回不支持。
+  /// 扫描 Classic Bluetooth 设备；Android 使用系统 Classic 扫描，Linux 使用 BlueZ `bredr`。
   classic,
 
-  /// Android 上同时扫描 BLE 与 Classic 设备；Linux/Windows/Web 仅使用 BLE 部分；耗电和事件量更高。
+  /// Android 上同时扫描 BLE 与 Classic 设备，Linux 使用 BlueZ `auto`；其它平台仅使用 BLE。
+  dual,
+}
+
+/// 扫描或连接结果中的蓝牙设备类型。
+enum BluetoothDeviceType {
+  /// 原生平台未提供类型或返回了未识别值。
+  unknown,
+
+  /// Bluetooth Low Energy 设备。
+  ble,
+
+  /// Classic Bluetooth 设备。
+  classic,
+
+  /// 同时支持 BLE 与 Classic 的双模设备。
   dual,
 }
 
@@ -112,6 +128,39 @@ enum BluetoothBondState {
   unknown,
 }
 
+/// 本地 GATT Server 事件类型。
+enum BluetoothGattServerEventType {
+  /// 原生平台返回了未识别的事件名称。
+  unknown,
+
+  /// 本地服务已添加，通常不包含中心设备标识。
+  serviceAdded,
+
+  /// 中心设备连接状态发生变化。
+  connectionState,
+
+  /// 中心设备读取本地特征。
+  characteristicRead,
+
+  /// 中心设备写入本地特征。
+  characteristicWrite,
+
+  /// 中心设备读取本地描述符。
+  descriptorRead,
+
+  /// 中心设备写入本地描述符。
+  descriptorWrite,
+
+  /// 中心设备订阅特征通知或指示。
+  subscribed,
+
+  /// 中心设备取消订阅特征通知或指示。
+  unsubscribed,
+
+  /// 本地特征通知或指示发送完成。
+  notificationSent,
+}
+
 /// GATT 特征写入类型。
 enum BluetoothWriteType {
   /// 有响应写入，默认值；可靠性优先，适合配置、控制命令。
@@ -142,7 +191,7 @@ enum BluetoothConnectionPriority {
 ///   [BluetoothAdapterState.unknown]。
 BluetoothAdapterState bluetoothAdapterStateFromString(String? value) {
   return BluetoothAdapterState.values.firstWhere(
-    (state) => state.name == value,
+    (state) => _enumNamesMatch(state.name, value),
     orElse: () => BluetoothAdapterState.unknown,
   );
 }
@@ -154,7 +203,7 @@ BluetoothAdapterState bluetoothAdapterStateFromString(String? value) {
 ///   [BluetoothPermissionStatus.unknown]。
 BluetoothPermissionStatus bluetoothPermissionStatusFromString(String? value) {
   return BluetoothPermissionStatus.values.firstWhere(
-    (status) => status.name == value,
+    (status) => _enumNamesMatch(status.name, value),
     orElse: () => BluetoothPermissionStatus.unknown,
   );
 }
@@ -166,7 +215,7 @@ BluetoothPermissionStatus bluetoothPermissionStatusFromString(String? value) {
 ///   [BluetoothConnectionState.unknown]。
 BluetoothConnectionState bluetoothConnectionStateFromString(String? value) {
   return BluetoothConnectionState.values.firstWhere(
-    (state) => state.name == value,
+    (state) => _enumNamesMatch(state.name, value),
     orElse: () => BluetoothConnectionState.unknown,
   );
 }
@@ -178,8 +227,46 @@ BluetoothConnectionState bluetoothConnectionStateFromString(String? value) {
 ///   [BluetoothBondState.unknown]。
 BluetoothBondState bluetoothBondStateFromString(String? value) {
   return BluetoothBondState.values.firstWhere(
-    (state) => state.name == value,
+    (state) => _enumNamesMatch(state.name, value),
     orElse: () => BluetoothBondState.unknown,
+  );
+}
+
+/// 将原生设备类型字符串转换为 [BluetoothDeviceType]。
+BluetoothDeviceType bluetoothDeviceTypeFromString(String? value) {
+  return BluetoothDeviceType.values.firstWhere(
+    (type) => _enumNamesMatch(type.name, value),
+    orElse: () => BluetoothDeviceType.unknown,
+  );
+}
+
+bool _enumNamesMatch(String enumName, String? wireName) {
+  if (wireName == null) {
+    return false;
+  }
+  String normalize(String value) =>
+      value.replaceAll(RegExp(r'[\s_-]'), '').toLowerCase();
+  return normalize(enumName) == normalize(wireName);
+}
+
+T _enumValueFromWire<T extends Enum>(
+  List<T> values,
+  Object? value,
+  T fallback,
+  String field,
+) {
+  if (value == null) {
+    return fallback;
+  }
+  if (value is! String) {
+    throw FormatException(
+      'Expected "$field" to be a string, received ${value.runtimeType}.',
+      value,
+    );
+  }
+  return values.firstWhere(
+    (item) => _enumNamesMatch(item.name, value),
+    orElse: () => fallback,
   );
 }
 
@@ -187,36 +274,162 @@ Map<String, dynamic> _asStringMap(Object? value) {
   if (value == null) {
     return <String, dynamic>{};
   }
-  return Map<String, dynamic>.from(value as Map<dynamic, dynamic>);
+  if (value is! Map) {
+    throw FormatException(
+      'Expected a map, received ${value.runtimeType}.',
+      value,
+    );
+  }
+
+  final result = <String, dynamic>{};
+  for (final entry in value.entries) {
+    final key = entry.key;
+    if (key is! String) {
+      throw FormatException(
+        'Expected a string map key, received ${key.runtimeType}.',
+        value,
+      );
+    }
+    result[key] = entry.value;
+  }
+  return result;
 }
 
 List<String> _asStringList(Object? value) {
   if (value == null) {
     return const <String>[];
   }
-  return (value as List<dynamic>).map((item) => item.toString()).toList();
+  if (value is! Iterable || value is String) {
+    throw FormatException(
+      'Expected a list of strings, received ${value.runtimeType}.',
+      value,
+    );
+  }
+
+  return value.map((item) {
+    if (item is! String) {
+      throw FormatException(
+        'Expected a string list item, received ${item.runtimeType}.',
+        item,
+      );
+    }
+    return item;
+  }).toList(growable: false);
+}
+
+List<dynamic> _asList(Object? value, {required String field}) {
+  if (value == null) {
+    return const <dynamic>[];
+  }
+  if (value is! List) {
+    throw FormatException(
+      'Expected "$field" to be a list, received ${value.runtimeType}.',
+      value,
+    );
+  }
+  return List<dynamic>.from(value);
 }
 
 Uint8List _asByteList(Object? value) {
-  if (value == null) {
-    return Uint8List(0);
-  }
-  if (value is Uint8List) {
-    return value;
-  }
-  if (value is ByteData) {
-    return value.buffer.asUint8List(value.offsetInBytes, value.lengthInBytes);
-  }
-  if (value is List<int>) {
+  if (value is Uint8ClampedList) {
     return Uint8List.fromList(value);
   }
-  return Uint8List.fromList(
-    (value as List<dynamic>).map((item) => (item as num).toInt()).toList(),
+  if (value is Uint8List) {
+    return Uint8List.fromList(value);
+  }
+  if (value is ByteData) {
+    return Uint8List.fromList(
+      value.buffer.asUint8List(value.offsetInBytes, value.lengthInBytes),
+    );
+  }
+  if (value is ByteBuffer) {
+    return Uint8List.fromList(value.asUint8List());
+  }
+  if (value is Int8List) {
+    return Uint8List.fromList(
+      Uint8List.view(value.buffer, value.offsetInBytes, value.lengthInBytes),
+    );
+  }
+  throw FormatException(
+    'Expected typed byte data, received ${value.runtimeType}.',
+    value,
   );
 }
 
+int? _asNullableInt(Object? value, {required String field}) {
+  if (value == null) {
+    return null;
+  }
+  if (value is int) {
+    return value;
+  }
+  throw FormatException(
+    'Expected "$field" to be an integer, received $value.',
+    value,
+  );
+}
+
+String _requiredString(Map<String, dynamic> map, String field) {
+  final value = map[field];
+  if (value is! String || value.trim().isEmpty) {
+    throw FormatException(
+      'Expected "$field" to be a non-empty string.',
+      value,
+    );
+  }
+  return value;
+}
+
+String? _asNullableString(Object? value, {required String field}) {
+  if (value == null) {
+    return null;
+  }
+  if (value is String) {
+    return value;
+  }
+  throw FormatException(
+    'Expected "$field" to be a string, received ${value.runtimeType}.',
+    value,
+  );
+}
+
+int _asInt(
+  Object? value, {
+  required String field,
+  int defaultValue = 0,
+}) {
+  return _asNullableInt(value, field: field) ?? defaultValue;
+}
+
+int _requiredInt(Object? value, {required String field}) {
+  final result = _asNullableInt(value, field: field);
+  if (result == null) {
+    throw FormatException('Expected "$field" to be an integer.', value);
+  }
+  return result;
+}
+
 bool _asBool(Object? value, {bool defaultValue = false}) {
-  return _asNullableBool(value) ?? defaultValue;
+  if (value == null) {
+    return defaultValue;
+  }
+  if (value is bool) {
+    return value;
+  }
+  throw FormatException(
+    'Expected a bool, received ${value.runtimeType}.',
+    value,
+  );
+}
+
+bool _requiredBool(Object? value, {required String field}) {
+  if (value is bool) {
+    return value;
+  }
+  throw FormatException(
+    'Expected "$field" to be a bool, received ${value.runtimeType}.',
+    value,
+  );
 }
 
 bool? _asNullableBool(Object? value) {
@@ -226,31 +439,43 @@ bool? _asNullableBool(Object? value) {
   if (value is bool) {
     return value;
   }
-  if (value is num) {
-    return value != 0;
-  }
-  if (value is String) {
-    final normalized = value.trim().toLowerCase();
-    if (normalized == 'true' || normalized == '1' || normalized == 'yes') {
-      return true;
-    }
-    if (normalized == 'false' || normalized == '0' || normalized == 'no') {
-      return false;
-    }
-  }
-  return null;
+  throw FormatException(
+    'Expected a bool, received ${value.runtimeType}.',
+    value,
+  );
 }
 
 Map<int, Uint8List> _asManufacturerData(Object? value) {
   final map = _asStringMap(value);
-  return map.map(
-    (key, bytes) => MapEntry(int.tryParse(key) ?? 0, _asByteList(bytes)),
-  );
+  final result = <int, Uint8List>{};
+  for (final entry in map.entries) {
+    final companyId = int.tryParse(entry.key);
+    if (companyId == null || companyId < 0 || companyId > 0xffff) {
+      throw FormatException(
+        'Manufacturer data key must be a Bluetooth SIG company ID '
+        '(0..65535), received ${entry.key}.',
+        value,
+      );
+    }
+    if (result.containsKey(companyId)) {
+      throw FormatException(
+        'Manufacturer data contains duplicate company ID $companyId.',
+        value,
+      );
+    }
+    result[companyId] = _asByteList(entry.value);
+  }
+  return result;
 }
 
 Map<String, Uint8List> _asServiceData(Object? value) {
   final map = _asStringMap(value);
-  return map.map((key, bytes) => MapEntry(key, _asByteList(bytes)));
+  return map.map((key, bytes) {
+    if (key.trim().isEmpty) {
+      throw FormatException('Service data UUID must not be empty.', value);
+    }
+    return MapEntry(key, _asByteList(bytes));
+  });
 }
 
 /// 蓝牙设备摘要信息。
@@ -265,7 +490,7 @@ class BluetoothDevice {
   /// - [id]：设备标识，无默认值。
   /// - [name]：设备名称，默认 `null`，可能因权限或广播缺失而为空。
   /// - [address]：设备地址，默认 `null`。Android 可能等同 MAC；iOS/macOS 通常不公开地址。
-  /// - [type]：设备类型，默认 `null`，例如 `ble`、`classic` 或平台原生类型。
+  /// - [deviceType]：设备类型，默认 [BluetoothDeviceType.unknown]。
   /// - [isConnected]：是否已连接，默认 `false`。
   /// - [isBonded]：是否已绑定/配对，默认 `false`；主要 Android 有意义。
   /// - [raw]：原生完整字段，默认 `const <String, dynamic>{}`，用于排查平台差异。
@@ -273,7 +498,7 @@ class BluetoothDevice {
     required this.id,
     this.name,
     this.address,
-    this.type,
+    this.deviceType = BluetoothDeviceType.unknown,
     this.isConnected = false,
     this.isBonded = false,
     this.raw = const <String, dynamic>{},
@@ -282,13 +507,15 @@ class BluetoothDevice {
   /// 从原生 Map 创建设备信息。
   ///
   /// 参数：
-  /// - [map]：原生数据，无默认值；缺失字段会使用构造函数默认值。
+  /// - [map]：原生数据，无默认值；`id` 缺失或为空时抛出 [FormatException]。
   factory BluetoothDevice.fromMap(Map<String, dynamic> map) {
     return BluetoothDevice(
-      id: map['id']?.toString() ?? '',
-      name: map['name']?.toString(),
-      address: map['address']?.toString(),
-      type: map['type']?.toString(),
+      id: _requiredString(map, 'id'),
+      name: _asNullableString(map['name'], field: 'name'),
+      address: _asNullableString(map['address'], field: 'address'),
+      deviceType: bluetoothDeviceTypeFromString(
+        _asNullableString(map['type'], field: 'type'),
+      ),
       isConnected: _asBool(map['isConnected']),
       isBonded: _asBool(map['isBonded']),
       raw: map,
@@ -305,8 +532,8 @@ class BluetoothDevice {
   /// 设备地址，默认 `null`；iOS/macOS 通常不公开真实地址。
   final String? address;
 
-  /// 设备类型，默认 `null`。
-  final String? type;
+  /// 设备类型，默认 [BluetoothDeviceType.unknown]。
+  final BluetoothDeviceType deviceType;
 
   /// 是否已连接，默认 `false`。
   final bool isConnected;
@@ -325,7 +552,7 @@ class BluetoothDevice {
       'id': id,
       if (name != null) 'name': name,
       if (address != null) 'address': address,
-      if (type != null) 'type': type,
+      'type': deviceType.name,
       'isConnected': isConnected,
       'isBonded': isBonded,
     };
@@ -334,7 +561,7 @@ class BluetoothDevice {
   /// 返回便于日志输出的设备摘要字符串。
   @override
   String toString() {
-    return 'BluetoothDevice(id: $id, name: $name, type: $type)';
+    return 'BluetoothDevice(id: $id, name: $name, deviceType: $deviceType)';
   }
 }
 
@@ -372,12 +599,15 @@ class BluetoothScanResult {
     final deviceMap = _asStringMap(map['device']);
     return BluetoothScanResult(
       device: BluetoothDevice.fromMap(deviceMap),
-      rssi: (map['rssi'] as num?)?.toInt() ?? 0,
-      localName: map['localName']?.toString(),
+      rssi: _requiredInt(map['rssi'], field: 'rssi'),
+      localName: _asNullableString(map['localName'], field: 'localName'),
       serviceUuids: _asStringList(map['serviceUuids']),
       manufacturerData: _asManufacturerData(map['manufacturerData']),
       serviceData: _asServiceData(map['serviceData']),
-      txPowerLevel: (map['txPowerLevel'] as num?)?.toInt(),
+      txPowerLevel: _asNullableInt(
+        map['txPowerLevel'],
+        field: 'txPowerLevel',
+      ),
       isConnectable: _asNullableBool(map['isConnectable']),
       raw: map,
     );
@@ -410,10 +640,69 @@ class BluetoothScanResult {
   /// 原生完整字段，默认空 Map。
   final Map<String, dynamic> raw;
 
+  /// 转为平台通道使用的标准 Map。
+  ///
+  /// 字节字段始终保留为 [Uint8List]，manufacturer company ID 转换为字符串键，
+  /// 与 Flutter StandardMessageCodec 及所有原生实现的约定一致。
+  Map<String, dynamic> toMap() {
+    return <String, dynamic>{
+      'device': device.toMap(),
+      'rssi': rssi,
+      if (localName != null) 'localName': localName,
+      'serviceUuids': serviceUuids,
+      'manufacturerData': manufacturerData.map(
+        (key, value) => MapEntry(key.toString(), Uint8List.fromList(value)),
+      ),
+      'serviceData': serviceData.map(
+        (key, value) => MapEntry(key, Uint8List.fromList(value)),
+      ),
+      if (txPowerLevel != null) 'txPowerLevel': txPowerLevel,
+      if (isConnectable != null) 'isConnectable': isConnectable,
+    };
+  }
+
   /// 返回便于日志输出的扫描结果摘要。
   @override
   String toString() {
     return 'BluetoothScanResult(device: $device, rssi: $rssi)';
+  }
+}
+
+/// 异步扫描失败事件。
+///
+/// Android 的扫描启动可能先成功返回，随后通过事件通道报告失败；其它平台当前通常不产生该事件。
+class BluetoothScanError {
+  /// 创建扫描错误。
+  const BluetoothScanError({
+    required this.code,
+    this.message,
+    this.raw = const <String, dynamic>{},
+  });
+
+  /// 从平台事件 Map 创建扫描错误。
+  factory BluetoothScanError.fromMap(Map<String, dynamic> map) {
+    return BluetoothScanError(
+      code: _requiredInt(map['code'], field: 'code'),
+      message: _asNullableString(map['message'], field: 'message'),
+      raw: map,
+    );
+  }
+
+  /// 平台扫描错误码。
+  final int code;
+
+  /// 可选的平台错误消息。
+  final String? message;
+
+  /// 未经裁剪的平台字段。
+  final Map<String, dynamic> raw;
+
+  /// 转为平台通道使用的标准 Map。
+  Map<String, dynamic> toMap() {
+    return <String, dynamic>{
+      'code': code,
+      if (message != null) 'message': message,
+    };
   }
 }
 
@@ -439,9 +728,13 @@ class BluetoothGattDescriptor {
   /// - [map]：原生描述符数据，无默认值。
   factory BluetoothGattDescriptor.fromMap(Map<String, dynamic> map) {
     return BluetoothGattDescriptor(
-      uuid: map['uuid']?.toString() ?? '',
-      characteristicUuid: map['characteristicUuid']?.toString(),
-      value: _asByteList(map['value']),
+      uuid: _requiredString(map, 'uuid'),
+      characteristicUuid: _asNullableString(
+        map['characteristicUuid'],
+        field: 'characteristicUuid',
+      ),
+      value:
+          map.containsKey('value') ? _asByteList(map['value']) : Uint8List(0),
       raw: map,
     );
   }
@@ -465,7 +758,7 @@ class BluetoothGattDescriptor {
     return <String, dynamic>{
       'uuid': uuid,
       if (characteristicUuid != null) 'characteristicUuid': characteristicUuid,
-      'value': value,
+      'value': Uint8List.fromList(value),
     };
   }
 }
@@ -500,16 +793,19 @@ class BluetoothGattCharacteristic {
   /// 参数：
   /// - [map]：原生特征数据，无默认值。
   factory BluetoothGattCharacteristic.fromMap(Map<String, dynamic> map) {
-    final descriptors =
-        (map['descriptors'] as List<dynamic>? ?? const <dynamic>[])
-            .map((item) => BluetoothGattDescriptor.fromMap(_asStringMap(item)))
-            .toList(growable: false);
+    final descriptors = _asList(
+      map['descriptors'],
+      field: 'descriptors',
+    )
+        .map((item) => BluetoothGattDescriptor.fromMap(_asStringMap(item)))
+        .toList(growable: false);
     return BluetoothGattCharacteristic(
-      uuid: map['uuid']?.toString() ?? '',
-      serviceUuid: map['serviceUuid']?.toString() ?? '',
+      uuid: _requiredString(map, 'uuid'),
+      serviceUuid: _requiredString(map, 'serviceUuid'),
       properties: _asStringList(map['properties']),
       permissions: _asStringList(map['permissions']),
-      value: _asByteList(map['value']),
+      value:
+          map.containsKey('value') ? _asByteList(map['value']) : Uint8List(0),
       descriptors: descriptors,
       raw: map,
     );
@@ -545,7 +841,7 @@ class BluetoothGattCharacteristic {
       'serviceUuid': serviceUuid,
       'properties': properties,
       'permissions': permissions,
-      'value': value,
+      'value': Uint8List.fromList(value),
       'descriptors':
           descriptors.map((descriptor) => descriptor.toMap()).toList(),
     };
@@ -591,14 +887,16 @@ class BluetoothGattService {
   /// 参数：
   /// - [map]：原生服务数据，无默认值。
   factory BluetoothGattService.fromMap(Map<String, dynamic> map) {
-    final characteristics =
-        (map['characteristics'] as List<dynamic>? ?? const <dynamic>[])
-            .map(
-              (item) => BluetoothGattCharacteristic.fromMap(_asStringMap(item)),
-            )
-            .toList(growable: false);
+    final characteristics = _asList(
+      map['characteristics'],
+      field: 'characteristics',
+    )
+        .map(
+          (item) => BluetoothGattCharacteristic.fromMap(_asStringMap(item)),
+        )
+        .toList(growable: false);
     return BluetoothGattService(
-      uuid: map['uuid']?.toString() ?? '',
+      uuid: _requiredString(map, 'uuid'),
       isPrimary: _asBool(map['isPrimary'], defaultValue: true),
       characteristics: characteristics,
       includedServices: _asStringList(map['includedServices']),
@@ -656,9 +954,11 @@ class BluetoothConnectionStateEvent {
   /// - [map]：原生事件数据，无默认值。
   factory BluetoothConnectionStateEvent.fromMap(Map<String, dynamic> map) {
     return BluetoothConnectionStateEvent(
-      deviceId: map['deviceId']?.toString() ?? '',
-      state: bluetoothConnectionStateFromString(map['state']?.toString()),
-      status: (map['status'] as num?)?.toInt(),
+      deviceId: _requiredString(map, 'deviceId'),
+      state: bluetoothConnectionStateFromString(
+        _requiredString(map, 'state'),
+      ),
+      status: _asNullableInt(map['status'], field: 'status'),
     );
   }
 
@@ -673,7 +973,7 @@ class BluetoothConnectionStateEvent {
 }
 
 /// GATT 特征值事件。
-class BluetoothCharacteristicValue {
+class BluetoothCharacteristicValueEvent {
   /// 创建特征值事件。
   ///
   /// 参数：
@@ -681,7 +981,7 @@ class BluetoothCharacteristicValue {
   /// - [serviceUuid]：服务 UUID，无默认值。
   /// - [characteristicUuid]：特征 UUID，无默认值。
   /// - [value]：收到的字节数组，无默认值。
-  const BluetoothCharacteristicValue({
+  const BluetoothCharacteristicValueEvent({
     required this.deviceId,
     required this.serviceUuid,
     required this.characteristicUuid,
@@ -692,11 +992,13 @@ class BluetoothCharacteristicValue {
   ///
   /// 参数：
   /// - [map]：原生事件数据，无默认值。
-  factory BluetoothCharacteristicValue.fromMap(Map<String, dynamic> map) {
-    return BluetoothCharacteristicValue(
-      deviceId: map['deviceId']?.toString() ?? '',
-      serviceUuid: map['serviceUuid']?.toString() ?? '',
-      characteristicUuid: map['characteristicUuid']?.toString() ?? '',
+  factory BluetoothCharacteristicValueEvent.fromMap(
+    Map<String, dynamic> map,
+  ) {
+    return BluetoothCharacteristicValueEvent(
+      deviceId: _requiredString(map, 'deviceId'),
+      serviceUuid: _requiredString(map, 'serviceUuid'),
+      characteristicUuid: _requiredString(map, 'characteristicUuid'),
       value: _asByteList(map['value']),
     );
   }
@@ -715,7 +1017,7 @@ class BluetoothCharacteristicValue {
 }
 
 /// GATT 描述符值事件。
-class BluetoothDescriptorValue {
+class BluetoothDescriptorValueEvent {
   /// 创建描述符值事件。
   ///
   /// 参数：
@@ -724,7 +1026,7 @@ class BluetoothDescriptorValue {
   /// - [characteristicUuid]：特征 UUID，无默认值。
   /// - [descriptorUuid]：描述符 UUID，无默认值。
   /// - [value]：收到的字节数组，无默认值。
-  const BluetoothDescriptorValue({
+  const BluetoothDescriptorValueEvent({
     required this.deviceId,
     required this.serviceUuid,
     required this.characteristicUuid,
@@ -736,12 +1038,12 @@ class BluetoothDescriptorValue {
   ///
   /// 参数：
   /// - [map]：原生事件数据，无默认值。
-  factory BluetoothDescriptorValue.fromMap(Map<String, dynamic> map) {
-    return BluetoothDescriptorValue(
-      deviceId: map['deviceId']?.toString() ?? '',
-      serviceUuid: map['serviceUuid']?.toString() ?? '',
-      characteristicUuid: map['characteristicUuid']?.toString() ?? '',
-      descriptorUuid: map['descriptorUuid']?.toString() ?? '',
+  factory BluetoothDescriptorValueEvent.fromMap(Map<String, dynamic> map) {
+    return BluetoothDescriptorValueEvent(
+      deviceId: _requiredString(map, 'deviceId'),
+      serviceUuid: _requiredString(map, 'serviceUuid'),
+      characteristicUuid: _requiredString(map, 'characteristicUuid'),
+      descriptorUuid: _requiredString(map, 'descriptorUuid'),
       value: _asByteList(map['value']),
     );
   }
@@ -777,8 +1079,8 @@ class BluetoothRssiEvent {
   /// - [map]：原生事件数据，无默认值。
   factory BluetoothRssiEvent.fromMap(Map<String, dynamic> map) {
     return BluetoothRssiEvent(
-      deviceId: map['deviceId']?.toString() ?? '',
-      rssi: (map['rssi'] as num?)?.toInt() ?? 0,
+      deviceId: _requiredString(map, 'deviceId'),
+      rssi: _requiredInt(map['rssi'], field: 'rssi'),
     );
   }
 
@@ -804,8 +1106,8 @@ class BluetoothMtuEvent {
   /// - [map]：原生事件数据，无默认值。
   factory BluetoothMtuEvent.fromMap(Map<String, dynamic> map) {
     return BluetoothMtuEvent(
-      deviceId: map['deviceId']?.toString() ?? '',
-      mtu: (map['mtu'] as num?)?.toInt() ?? 0,
+      deviceId: _requiredString(map, 'deviceId'),
+      mtu: _requiredInt(map['mtu'], field: 'mtu'),
     );
   }
 
@@ -831,8 +1133,10 @@ class BluetoothBondStateEvent {
   /// - [map]：原生事件数据，无默认值。
   factory BluetoothBondStateEvent.fromMap(Map<String, dynamic> map) {
     return BluetoothBondStateEvent(
-      deviceId: map['deviceId']?.toString() ?? '',
-      state: bluetoothBondStateFromString(map['state']?.toString()),
+      deviceId: _requiredString(map, 'deviceId'),
+      state: bluetoothBondStateFromString(
+        _requiredString(map, 'state'),
+      ),
     );
   }
 
@@ -897,7 +1201,7 @@ enum BluetoothPhy {
 /// - [value]：原生 PHY 名称，默认可传 `null`；无法识别时返回 [BluetoothPhy.unknown]。
 BluetoothPhy bluetoothPhyFromString(String? value) {
   return BluetoothPhy.values.firstWhere(
-    (phy) => phy.name == value,
+    (phy) => _enumNamesMatch(phy.name, value),
     orElse: () => BluetoothPhy.unknown,
   );
 }
@@ -946,10 +1250,12 @@ class BluetoothAdapterInfo {
   /// - [map]：原生适配器数据，无默认值；缺失布尔字段会按 `false` 处理。
   factory BluetoothAdapterInfo.fromMap(Map<String, dynamic> map) {
     return BluetoothAdapterInfo(
-      isSupported: _asBool(map['isSupported']),
-      state: bluetoothAdapterStateFromString(map['state']?.toString()),
-      name: map['name']?.toString(),
-      address: map['address']?.toString(),
+      isSupported: _requiredBool(map['isSupported'], field: 'isSupported'),
+      state: bluetoothAdapterStateFromString(
+        _requiredString(map, 'state'),
+      ),
+      name: _asNullableString(map['name'], field: 'name'),
+      address: _asNullableString(map['address'], field: 'address'),
       isBleSupported: _asBool(map['isBleSupported']),
       isMultipleAdvertisementSupported:
           _asBool(map['isMultipleAdvertisementSupported']),
@@ -1009,6 +1315,25 @@ class BluetoothAdapterInfo {
 
   /// 原生完整字段，默认空 Map。
   final Map<String, dynamic> raw;
+
+  /// 转为平台通道使用的标准 Map。
+  Map<String, dynamic> toMap() {
+    return <String, dynamic>{
+      'isSupported': isSupported,
+      'state': state.name,
+      if (name != null) 'name': name,
+      if (address != null) 'address': address,
+      'isBleSupported': isBleSupported,
+      'isMultipleAdvertisementSupported': isMultipleAdvertisementSupported,
+      'isOffloadedFilteringSupported': isOffloadedFilteringSupported,
+      'isOffloadedScanBatchingSupported': isOffloadedScanBatchingSupported,
+      'isLe2MPhySupported': isLe2MPhySupported,
+      'isLeCodedPhySupported': isLeCodedPhySupported,
+      'isLeExtendedAdvertisingSupported': isLeExtendedAdvertisingSupported,
+      'isLePeriodicAdvertisingSupported': isLePeriodicAdvertisingSupported,
+      'isDiscovering': isDiscovering,
+    };
+  }
 }
 
 /// BLE 广播数据。
@@ -1033,6 +1358,20 @@ class BluetoothAdvertisementData {
     this.manufacturerData = const <int, Uint8List>{},
     this.serviceData = const <String, Uint8List>{},
   });
+
+  /// 从平台通道 Map 创建广播数据。
+  ///
+  /// 字节字段必须使用 StandardMessageCodec 的 typed-data 格式。
+  factory BluetoothAdvertisementData.fromMap(Map<String, dynamic> map) {
+    return BluetoothAdvertisementData(
+      localName: _asNullableString(map['localName'], field: 'localName'),
+      includeDeviceName: _asBool(map['includeDeviceName']),
+      includeTxPowerLevel: _asBool(map['includeTxPowerLevel']),
+      serviceUuids: _asStringList(map['serviceUuids']),
+      manufacturerData: _asManufacturerData(map['manufacturerData']),
+      serviceData: _asServiceData(map['serviceData']),
+    );
+  }
 
   /// 广播本地名称，默认 `null`。
   final String? localName;
@@ -1062,9 +1401,11 @@ class BluetoothAdvertisementData {
       'includeTxPowerLevel': includeTxPowerLevel,
       'serviceUuids': serviceUuids,
       'manufacturerData': manufacturerData.map(
-        (key, value) => MapEntry(key.toString(), value),
+        (key, value) => MapEntry(key.toString(), Uint8List.fromList(value)),
       ),
-      'serviceData': serviceData,
+      'serviceData': serviceData.map(
+        (key, value) => MapEntry(key, Uint8List.fromList(value)),
+      ),
     };
   }
 }
@@ -1084,6 +1425,29 @@ class BluetoothAdvertisingSettings {
     this.connectable = true,
     this.timeout,
   });
+
+  /// 从平台通道 Map 创建广播设置。
+  factory BluetoothAdvertisingSettings.fromMap(Map<String, dynamic> map) {
+    final timeoutMs = _asNullableInt(map['timeoutMs'], field: 'timeoutMs');
+    return BluetoothAdvertisingSettings(
+      mode: _enumValueFromWire(
+        BluetoothAdvertisingMode.values,
+        map['mode'],
+        BluetoothAdvertisingMode.balanced,
+        'mode',
+      ),
+      txPowerLevel: _enumValueFromWire(
+        BluetoothTxPowerLevel.values,
+        map['txPowerLevel'],
+        BluetoothTxPowerLevel.medium,
+        'txPowerLevel',
+      ),
+      connectable: _asBool(map['connectable'], defaultValue: true),
+      timeout: timeoutMs == null || timeoutMs == 0
+          ? null
+          : Duration(milliseconds: timeoutMs),
+    );
+  }
 
   /// 广播模式，默认 [BluetoothAdvertisingMode.balanced]。
   final BluetoothAdvertisingMode mode;
@@ -1130,9 +1494,12 @@ class BluetoothAdvertisingStateEvent {
   /// - [map]：原生事件数据，无默认值。
   factory BluetoothAdvertisingStateEvent.fromMap(Map<String, dynamic> map) {
     return BluetoothAdvertisingStateEvent(
-      isAdvertising: _asBool(map['isAdvertising']),
-      errorCode: (map['errorCode'] as num?)?.toInt(),
-      message: map['message']?.toString(),
+      isAdvertising: _requiredBool(
+        map['isAdvertising'],
+        field: 'isAdvertising',
+      ),
+      errorCode: _asNullableInt(map['errorCode'], field: 'errorCode'),
+      message: _asNullableString(map['message'], field: 'message'),
     );
   }
 
@@ -1147,14 +1514,13 @@ class BluetoothAdvertisingStateEvent {
 }
 
 /// 本地 GATT Server 请求/状态事件。
-class BluetoothGattServerRequest {
-  /// 创建 GATT Server 请求事件。
+class BluetoothGattServerEvent {
+  /// 创建 GATT Server 请求或状态事件。
   ///
   /// 参数：
-  /// - [event]：事件名称，无默认值。常见值包括 `serviceAdded`、`connectionState`、
-  ///   `characteristicRead`、`characteristicWrite`、`descriptorRead`、`descriptorWrite`、
-  ///   `subscribed`、`unsubscribed`、`notificationSent`。
-  /// - [deviceId]：中心设备标识，无默认值；iOS/macOS 为 central UUID，Android 为设备地址。
+  /// - [type]：事件类型，无默认值。
+  /// - [deviceId]：中心设备标识，默认 `null`；服务添加等状态事件没有中心设备，
+  ///   读写请求中 iOS/macOS 为 central UUID、Android 为设备地址。
   /// - [serviceUuid]：服务 UUID，默认 `null`。
   /// - [characteristicUuid]：特征 UUID，默认 `null`。
   /// - [descriptorUuid]：描述符 UUID，默认 `null`。
@@ -1163,10 +1529,13 @@ class BluetoothGattServerRequest {
   /// - [value]：请求或响应字节数组，默认空 [Uint8List]。
   /// - [preparedWrite]：是否 prepared write，默认 `false`；主要 Android 有意义。
   /// - [responseNeeded]：是否需要响应，默认 `false`。
+  /// - [connectionState]：中心设备连接状态，默认 `null`。
+  /// - [status]：平台状态码，默认 `null`。
+  /// - [message]：平台状态或错误消息，默认 `null`。
   /// - [raw]：原生完整字段，默认 `const <String, dynamic>{}`。
-  BluetoothGattServerRequest({
-    required this.event,
-    required this.deviceId,
+  BluetoothGattServerEvent({
+    required this.type,
+    this.deviceId,
     this.serviceUuid,
     this.characteristicUuid,
     this.descriptorUuid,
@@ -1175,34 +1544,58 @@ class BluetoothGattServerRequest {
     Uint8List? value,
     this.preparedWrite = false,
     this.responseNeeded = false,
+    this.connectionState,
+    this.status,
+    this.message,
     this.raw = const <String, dynamic>{},
   }) : value = value ?? Uint8List(0);
 
-  /// 从原生 Map 创建 GATT Server 请求事件。
+  /// 从原生 Map 创建 GATT Server 请求或状态事件。
   ///
   /// 参数：
   /// - [map]：原生事件数据，无默认值。
-  factory BluetoothGattServerRequest.fromMap(Map<String, dynamic> map) {
-    return BluetoothGattServerRequest(
-      event: map['event']?.toString() ?? '',
-      deviceId: map['deviceId']?.toString() ?? '',
-      serviceUuid: map['serviceUuid']?.toString(),
-      characteristicUuid: map['characteristicUuid']?.toString(),
-      descriptorUuid: map['descriptorUuid']?.toString(),
-      requestId: (map['requestId'] as num?)?.toInt(),
-      offset: (map['offset'] as num?)?.toInt() ?? 0,
-      value: _asByteList(map['value']),
+  factory BluetoothGattServerEvent.fromMap(Map<String, dynamic> map) {
+    final event = _requiredString(map, 'event');
+    final state = _asNullableString(map['state'], field: 'state');
+    return BluetoothGattServerEvent(
+      type: _enumValueFromWire(
+        BluetoothGattServerEventType.values,
+        event,
+        BluetoothGattServerEventType.unknown,
+        'event',
+      ),
+      deviceId: _asNullableString(map['deviceId'], field: 'deviceId'),
+      serviceUuid: _asNullableString(
+        map['serviceUuid'],
+        field: 'serviceUuid',
+      ),
+      characteristicUuid: _asNullableString(
+        map['characteristicUuid'],
+        field: 'characteristicUuid',
+      ),
+      descriptorUuid: _asNullableString(
+        map['descriptorUuid'],
+        field: 'descriptorUuid',
+      ),
+      requestId: _asNullableInt(map['requestId'], field: 'requestId'),
+      offset: _asInt(map['offset'], field: 'offset'),
+      value:
+          map.containsKey('value') ? _asByteList(map['value']) : Uint8List(0),
       preparedWrite: _asBool(map['preparedWrite']),
       responseNeeded: _asBool(map['responseNeeded']),
+      connectionState:
+          state == null ? null : bluetoothConnectionStateFromString(state),
+      status: _asNullableInt(map['status'], field: 'status'),
+      message: _asNullableString(map['message'], field: 'message'),
       raw: map,
     );
   }
 
-  /// 事件名称。
-  final String event;
+  /// 事件类型；未知 wire 事件名称映射为 [BluetoothGattServerEventType.unknown]。
+  final BluetoothGattServerEventType type;
 
-  /// 中心设备标识。
-  final String deviceId;
+  /// 中心设备标识，服务状态事件中为 `null`。
+  final String? deviceId;
 
   /// 服务 UUID，默认 `null`。
   final String? serviceUuid;
@@ -1227,6 +1620,15 @@ class BluetoothGattServerRequest {
 
   /// 是否需要响应，默认 `false`。
   final bool responseNeeded;
+
+  /// 中心设备连接状态，非连接状态事件中默认 `null`。
+  final BluetoothConnectionState? connectionState;
+
+  /// 平台状态码，默认 `null`。
+  final int? status;
+
+  /// 平台状态或错误消息，默认 `null`。
+  final String? message;
 
   /// 原生完整字段，默认空 Map。
   final Map<String, dynamic> raw;
@@ -1254,10 +1656,14 @@ class BluetoothPhyEvent {
   /// - [map]：原生事件数据，无默认值。
   factory BluetoothPhyEvent.fromMap(Map<String, dynamic> map) {
     return BluetoothPhyEvent(
-      deviceId: map['deviceId']?.toString() ?? '',
-      txPhy: bluetoothPhyFromString(map['txPhy']?.toString()),
-      rxPhy: bluetoothPhyFromString(map['rxPhy']?.toString()),
-      status: (map['status'] as num?)?.toInt(),
+      deviceId: _requiredString(map, 'deviceId'),
+      txPhy: bluetoothPhyFromString(
+        _requiredString(map, 'txPhy'),
+      ),
+      rxPhy: bluetoothPhyFromString(
+        _requiredString(map, 'rxPhy'),
+      ),
+      status: _asNullableInt(map['status'], field: 'status'),
     );
   }
 
@@ -1294,9 +1700,11 @@ class BluetoothClassicConnectionEvent {
   /// - [map]：原生事件数据，无默认值。
   factory BluetoothClassicConnectionEvent.fromMap(Map<String, dynamic> map) {
     return BluetoothClassicConnectionEvent(
-      deviceId: map['deviceId']?.toString() ?? '',
-      state: bluetoothConnectionStateFromString(map['state']?.toString()),
-      error: map['error']?.toString(),
+      deviceId: _requiredString(map, 'deviceId'),
+      state: bluetoothConnectionStateFromString(
+        _requiredString(map, 'state'),
+      ),
+      error: _asNullableString(map['error'], field: 'error'),
     );
   }
 
@@ -1328,7 +1736,7 @@ class BluetoothClassicDataEvent {
   /// - [map]：原生事件数据，无默认值。
   factory BluetoothClassicDataEvent.fromMap(Map<String, dynamic> map) {
     return BluetoothClassicDataEvent(
-      deviceId: map['deviceId']?.toString() ?? '',
+      deviceId: _requiredString(map, 'deviceId'),
       value: _asByteList(map['value']),
     );
   }

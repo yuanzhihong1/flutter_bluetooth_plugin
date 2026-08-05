@@ -64,8 +64,11 @@
 
 ```yaml
 dependencies:
-  flutter_bluetooth_plugin: ^2.0.0
+  flutter_bluetooth_plugin: ^3.0.0
 ```
+
+3.x 保持 2.x 的包约束不变：Dart 3.4 或更高版本、Flutter 3.3 或更高版本。
+由于 Flutter 自带 Dart SDK，Flutter 3.22 是首个包含 Dart 3.4 的稳定版本。
 
 导入公共 API：
 
@@ -230,15 +233,15 @@ await bluetooth.writeCharacteristic(
   writeType: BluetoothWriteType.withResponse,
 );
 
-final notifySub = bluetooth.characteristicValues.listen((event) {
+final notifySub = bluetooth.characteristicValueEvents.listen((event) {
   print('${event.characteristicUuid}: ${event.value}');
 });
 
-await bluetooth.setCharacteristicNotification(
+await bluetooth.setCharacteristicNotificationsEnabled(
   deviceId: deviceId,
   serviceUuid: service.uuid,
   characteristicUuid: characteristic.uuid,
-  enable: true,
+  enabled: true,
 );
 ```
 
@@ -263,7 +266,7 @@ await bluetooth.writeDescriptor(
 );
 ```
 
-订阅通知时，更推荐使用 `setCharacteristicNotification()`，不要直接写 CCCD；Web 平台尤其如此。
+订阅通知时，更推荐使用 `setCharacteristicNotificationsEnabled()`，不要直接写 CCCD；Web 平台尤其如此。
 
 ### RSSI、MTU、最大写入长度、PHY
 
@@ -304,7 +307,7 @@ final priorityChanged = await bluetooth.requestConnectionPriority(
 const serviceUuid = '0000fff0-0000-1000-8000-00805f9b34fb';
 const characteristicUuid = '0000fff1-0000-1000-8000-00805f9b34fb';
 
-if (await bluetooth.isPeripheralSupported()) {
+if (await bluetooth.isPeripheralModeSupported()) {
   await bluetooth.setGattServerServices(
     <BluetoothGattService>[
       BluetoothGattService(
@@ -342,8 +345,8 @@ if (await bluetooth.isPeripheralSupported()) {
   );
 }
 
-final serverSub = bluetooth.gattServerRequests.listen((event) {
-  print('${event.event} from ${event.deviceId}: ${event.value}');
+final serverSub = bluetooth.gattServerEvents.listen((event) {
+  print('${event.type.name} from ${event.deviceId ?? 'local'}: ${event.value}');
 });
 ```
 
@@ -381,11 +384,11 @@ await bluetooth.connectClassic(
   timeout: const Duration(seconds: 15),
 );
 
-final classicStateSub = bluetooth.classicConnectionState.listen((event) {
+final classicStateSub = bluetooth.classicConnectionStateChanges.listen((event) {
   print('${event.deviceId}: ${event.state} ${event.error ?? ''}');
 });
 
-final classicDataSub = bluetooth.classicData.listen((event) {
+final classicDataSub = bluetooth.classicDataEvents.listen((event) {
   print('Classic ${event.deviceId}: ${event.value}');
 });
 
@@ -401,7 +404,7 @@ await bluetooth.writeClassic(macAddress, Uint8List.fromList(<int>[1, 2, 3]));
 | `getPlatformVersion()` | 获取平台版本字符串。 | 各平台返回自己的系统/浏览器版本信息。 |
 | `isSupported()` | 判断当前设备/平台是否支持蓝牙。 | Web 还要求安全上下文和 Web Bluetooth API。 |
 | `getAdapterState()` | 读取 `unknown`、`unsupported`、`unauthorized`、`poweredOff`、`poweredOn`、`resetting`、`turningOn`、`turningOff`。 | Linux 映射 BlueZ `Powered`；Web 映射浏览器 availability。 |
-| `adapterState` | 监听适配器状态变化。 | Linux/Web 会尽量先发当前映射状态。 |
+| `adapterStateChanges` | 监听适配器状态变化。 | Linux/Web 会尽量先发当前映射状态。 |
 | `getAdapterInfo()` | 获取适配器名称、地址和能力标记。 | Android 能力字段最完整；Apple/Web 通常不公开硬件地址。 |
 | `isScanning()` | 判断当前是否扫描/发现中。 | Android 包含 BLE 和 Classic discovery；Web 表示选择器是否打开。 |
 | `setAdapterName(name)` | 尝试修改本机蓝牙适配器名称/别名。 | Android、Linux 有效；其它平台返回 `false`。 |
@@ -417,6 +420,7 @@ await bluetooth.writeClassic(macAddress, Uint8List.fromList(<int>[1, 2, 3]));
 | `startScan(serviceUuids, timeout, allowDuplicates, scanMode)` | 开始 BLE 扫描、Classic discovery 或 Web 设备选择。 | `serviceUuids` 为空表示不按 BLE 服务过滤，适合首次验证。 |
 | `stopScan()` | 停止扫描/发现。 | Web 不能主动关闭浏览器原生选择器，只会清理本地状态。 |
 | `scanResults` | 监听 `BluetoothScanResult`。 | 建议先订阅再调用 `startScan()`，避免漏掉早期结果。 |
+| `scanErrors` | 监听异步 `BluetoothScanError`。 | Android/Windows 可能在 `startScan()` 返回后才报告失败。 |
 | `getBondedDevices()` | 获取已绑定/已配对设备。 | Android/Linux 最完整；Apple 无公开配对列表。 |
 | `getConnectedDevices(serviceUuids)` | 获取已连接设备。 | iOS/macOS/Web 建议传目标服务 UUID。 |
 | `getDevice(deviceId)` | 查询一个已知设备。 | `deviceId` 是平台相关标识，建议保存扫描结果中的 ID。 |
@@ -428,16 +432,16 @@ await bluetooth.writeClassic(macAddress, Uint8List.fromList(<int>[1, 2, 3]));
 | --- | --- | --- |
 | `connect(deviceId, autoConnect, timeout)` | 建立 BLE GATT 连接。 | `autoConnect` 仅 Android 有意义；Web 设备必须经过选择器授权。 |
 | `disconnect(deviceId)` | 断开 BLE 连接。 | Android 未连接也视为成功；Apple 找不到设备时可能报错。 |
-| `getConnectionState(deviceId)` | 读取当前连接状态。 | UI 建议结合 `connectionState` 事件流。 |
-| `connectionState` | 监听 `BluetoothConnectionStateEvent`。 | Android 事件可能带原生 GATT status。 |
+| `getConnectionState(deviceId)` | 读取当前连接状态。 | UI 建议结合 `connectionStateChanges` 事件流。 |
+| `connectionStateChanges` | 监听 `BluetoothConnectionStateEvent`。 | Android 事件可能带原生 GATT status。 |
 | `discoverServices(deviceId)` | 发现 GATT 服务/特征/描述符。 | Web 只能发现选择器授权过的服务。 |
 | `readCharacteristic(...)` | 读取特征值。 | 需要已连接设备和服务/特征 UUID。 |
 | `writeCharacteristic(..., writeType)` | 写入特征值。 | `withResponse` 更可靠；`withoutResponse` 更适合高吞吐。 |
-| `setCharacteristicNotification(..., enable)` | 开启/关闭特征通知或指示。 | 使用各平台原生订阅能力，优先于手写 CCCD。 |
-| `characteristicValues` | 监听通知/指示/读值更新。 | 事件模型为 `BluetoothCharacteristicValue`。 |
+| `setCharacteristicNotificationsEnabled(..., enabled)` | 开启/关闭特征通知或指示。 | 使用各平台原生订阅能力，优先于手写 CCCD。 |
+| `characteristicValueEvents` | 监听通知/指示/读值更新。 | 事件模型为 `BluetoothCharacteristicValueEvent`。 |
 | `readDescriptor(...)` | 读取描述符值。 | Web 要求父服务已授权。 |
 | `writeDescriptor(...)` | 写入描述符值。 | Web 不允许通过直接写 CCCD 来订阅通知。 |
-| `descriptorValues` | 监听描述符读写值事件。 | 主要用于诊断。 |
+| `descriptorValueEvents` | 监听描述符读写值事件。 | 主要用于诊断。 |
 
 ### 链路诊断与 Android BLE 扩展
 
@@ -454,21 +458,21 @@ await bluetooth.writeClassic(macAddress, Uint8List.fromList(<int>[1, 2, 3]));
 | `requestConnectionPriority(deviceId, priority)` | 请求 `balanced`、`high`、`lowPower` 连接优先级。 | 仅 Android 支持，其它平台返回 `false`。 |
 | `createBond(deviceId)` | 发起配对/绑定。 | Android 和 Linux 支持。 |
 | `removeBond(deviceId)` | 移除配对/绑定。 | Android 和 Linux 支持。 |
-| `bondState` | 监听绑定状态事件。 | Android/Linux 有事件。 |
+| `bondStateChanges` | 监听绑定状态事件。 | Android/Linux 有事件。 |
 
 ### 外设、本地 GATT Server 与广播
 
 | API | 用途 | 平台差异 |
 | --- | --- | --- |
-| `isPeripheralSupported()` | 判断是否支持本地外设/广播能力。 | Android/iOS/macOS 可能支持；Linux/Windows/Web 返回 `false`。 |
+| `isPeripheralModeSupported()` | 判断是否支持本地外设/广播能力。 | Android/iOS/macOS 可能支持；Linux/Windows/Web 返回 `false`。 |
 | `setGattServerServices(services)` | 注册本地 GATT 服务。 | Android/iOS/macOS 支持。 |
 | `clearGattServerServices()` | 清空本地 GATT 服务。 | 不支持平台为空操作。 |
 | `startAdvertising(advertisementData, scanResponse, settings)` | 开始 BLE 广播。 | Android 支持字段最完整；iOS/macOS 主要使用 localName 和 serviceUuids。 |
 | `stopAdvertising()` | 停止 BLE 广播。 | 不支持平台为空操作。 |
-| `advertisingState` | 监听广播启动、停止或错误。 | Android 可带错误码。 |
+| `advertisingStateChanges` | 监听广播启动、停止或错误。 | Android 可带错误码。 |
 | `updateLocalCharacteristicValue(...)` | 更新本地特征缓存值。 | 读响应或主动通知前可调用。 |
 | `notifyGattServerCharacteristic(..., confirm)` | 从本地 GATT Server 发送通知/指示。 | Android 可指定设备和 indication 确认；iOS/macOS 发给已订阅中心设备。 |
-| `gattServerRequests` | 监听本地服务端事件。 | Android/iOS/macOS 产生读写、订阅等事件。 |
+| `gattServerEvents` | 监听本地服务端事件。 | Android/iOS/macOS 产生读写、订阅等事件。 |
 
 ### Android Classic RFCOMM
 
@@ -479,8 +483,8 @@ await bluetooth.writeClassic(macAddress, Uint8List.fromList(<int>[1, 2, 3]));
 | `stopClassicServer()` | 停止 RFCOMM 服务端。 | 不支持平台为空操作。 |
 | `disconnectClassic(deviceId)` | 断开 Classic RFCOMM 连接。 | 仅 Android。 |
 | `writeClassic(deviceId, value)` | 向 RFCOMM 连接写入字节。 | 仅 Android。 |
-| `classicConnectionState` | 监听 Classic 连接状态。 | 仅 Android。 |
-| `classicData` | 监听 Classic 收到的数据。 | 仅 Android。 |
+| `classicConnectionStateChanges` | 监听 Classic 连接状态。 | 仅 Android。 |
+| `classicDataEvents` | 监听 Classic 收到的数据。 | 仅 Android。 |
 
 ## 模型与枚举
 
@@ -489,6 +493,7 @@ await bluetooth.writeClassic(macAddress, Uint8List.fromList(<int>[1, 2, 3]));
 - `BluetoothAdapterState`：`unknown`、`unsupported`、`unauthorized`、`poweredOff`、`poweredOn`、`resetting`、`turningOn`、`turningOff`。
 - `BluetoothPermissionStatus`：`unknown`、`notDetermined`、`granted`、`denied`、`restricted`、`permanentlyDenied`、`notApplicable`。
 - `BluetoothScanMode`：`ble`、`classic`、`dual`。
+- `BluetoothDeviceType`：`unknown`、`ble`、`classic`、`dual`。
 - `BluetoothConnectionState`：`disconnected`、`connecting`、`connected`、`disconnecting`、`unknown`。
 - `BluetoothBondState`：`none`、`bonding`、`bonded`、`unknown`。
 - `BluetoothWriteType`：`withResponse`、`withoutResponse`。
@@ -500,7 +505,7 @@ await bluetooth.writeClassic(macAddress, Uint8List.fromList(<int>[1, 2, 3]));
 ### 数据模型
 
 - `BluetoothAdapterInfo`：蓝牙支持状态、适配器状态、名称、地址、BLE 支持、Android 能力标记、是否发现中、原始平台字段。
-- `BluetoothDevice`：`id`、`name`、`address`、`type`、`isConnected`、`isBonded`、`raw`。
+- `BluetoothDevice`：`id`、`name`、`address`、强类型 `deviceType`、`isConnected`、`isBonded`、`raw`。
 - `BluetoothScanResult`：设备、RSSI、本地名称、服务 UUID、厂商数据、服务数据、发射功率、可连接标记、原始字段。
 - `BluetoothGattService`：服务 UUID、是否主服务、包含服务、特征列表。
 - `BluetoothGattCharacteristic`：特征 UUID、服务 UUID、属性、权限、值、描述符，以及 `canRead`、`canWrite`、`canNotify`、`canIndicate` 等快捷判断。
@@ -511,13 +516,14 @@ await bluetooth.writeClassic(macAddress, Uint8List.fromList(<int>[1, 2, 3]));
 ### 事件模型
 
 - `BluetoothConnectionStateEvent`
-- `BluetoothCharacteristicValue`
-- `BluetoothDescriptorValue`
+- `BluetoothScanError`
+- `BluetoothCharacteristicValueEvent`
+- `BluetoothDescriptorValueEvent`
 - `BluetoothRssiEvent`
 - `BluetoothMtuEvent`
 - `BluetoothBondStateEvent`
 - `BluetoothAdvertisingStateEvent`
-- `BluetoothGattServerRequest`
+- `BluetoothGattServerEvent`
 - `BluetoothPhyEvent`
 - `BluetoothClassicConnectionEvent`
 - `BluetoothClassicDataEvent`
@@ -530,6 +536,7 @@ await bluetooth.writeClassic(macAddress, Uint8List.fromList(<int>[1, 2, 3]));
 - `bluetoothPermissionStatusFromString(value)`
 - `bluetoothConnectionStateFromString(value)`
 - `bluetoothBondStateFromString(value)`
+- `bluetoothDeviceTypeFromString(value)`
 - `bluetoothPhyFromString(value)`
 
 ## 平台差异说明
@@ -573,8 +580,8 @@ Web 后端封装 Web Bluetooth。它不能被动扫描；`startScan()` 会打开
 ### 收不到通知
 
 - 确认特征属性包含 `notify` 或 `indicate`。
-- 使用 `setCharacteristicNotification(..., enable: true)`，不要直接写 CCCD。
-- 保持 `characteristicValues` 的订阅不被释放。
+- 使用 `setCharacteristicNotificationsEnabled(..., enabled: true)`，不要直接写 CCCD。
+- 保持 `characteristicValueEvents` 的订阅不被释放。
 - 有些设备需要先配对/绑定，才允许加密通知。
 
 ### Android 广播启动失败

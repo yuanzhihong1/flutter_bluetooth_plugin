@@ -101,8 +101,10 @@ abstract class FlutterBluetoothPluginPlatform extends PlatformInterface {
   /// 无参数。Android/iOS/macOS 会推送系统状态变化；Linux 监听 BlueZ Adapter
   /// `PropertiesChanged` 并在订阅时先发送当前状态；Web 先发送当前 availability 映射状态，
   /// 并在浏览器 availabilitychanged 时更新。建议用它驱动 UI，而不是频繁轮询 [getAdapterState]。
-  Stream<BluetoothAdapterState> get adapterState {
-    throw UnimplementedError('adapterState has not been implemented.');
+  Stream<BluetoothAdapterState> get adapterStateChanges {
+    throw UnimplementedError(
+      'adapterStateChanges has not been implemented.',
+    );
   }
 
   /// 检查蓝牙相关权限状态，不触发系统授权弹窗。
@@ -192,6 +194,12 @@ abstract class FlutterBluetoothPluginPlatform extends PlatformInterface {
     throw UnimplementedError('scanResults has not been implemented.');
   }
 
+  /// 监听异步扫描失败。
+  ///
+  /// 默认返回空流，因此没有异步扫描错误事件的平台无需覆盖。
+  Stream<BluetoothScanError> get scanErrors =>
+      const Stream<BluetoothScanError>.empty();
+
   /// 获取已配对/已绑定设备列表。
   ///
   /// 无参数。Android 返回系统已绑定设备；iOS/macOS 没有公开配对列表，返回空列表；Web
@@ -266,7 +274,7 @@ abstract class FlutterBluetoothPluginPlatform extends PlatformInterface {
   /// 获取指定设备当前 BLE 连接状态。
   ///
   /// 参数：
-  /// - [deviceId]：设备标识，无默认值。建议结合 [connectionState] 监听状态变化。
+  /// - [deviceId]：设备标识，无默认值。建议结合 [connectionStateChanges] 监听状态变化。
   Future<BluetoothConnectionState> getConnectionState(String deviceId) {
     throw UnimplementedError('getConnectionState() has not been implemented.');
   }
@@ -275,8 +283,10 @@ abstract class FlutterBluetoothPluginPlatform extends PlatformInterface {
   ///
   /// 无参数。事件中包含 [BluetoothConnectionStateEvent.deviceId] 和状态；Linux 由 BlueZ
   /// Device `Connected` 变化触发；Android 还可能包含原生 GATT 状态码。
-  Stream<BluetoothConnectionStateEvent> get connectionState {
-    throw UnimplementedError('connectionState has not been implemented.');
+  Stream<BluetoothConnectionStateEvent> get connectionStateChanges {
+    throw UnimplementedError(
+      'connectionStateChanges has not been implemented.',
+    );
   }
 
   /// 发现指定 BLE 设备的 GATT 服务。
@@ -332,28 +342,30 @@ abstract class FlutterBluetoothPluginPlatform extends PlatformInterface {
   /// - [deviceId]：已连接设备标识，无默认值。
   /// - [serviceUuid]：服务 UUID，无默认值。
   /// - [characteristicUuid]：特征 UUID，无默认值。
-  /// - [enable]：`true` 开启，`false` 关闭，无默认值。
+  /// - [enabled]：`true` 开启，`false` 关闭，无默认值。
   ///
-  /// 收到的数据从 [characteristicValues] 监听。Android 会写 CCCD；iOS/macOS 使用
+  /// 收到的数据从 [characteristicValueEvents] 监听。Android 会写 CCCD；iOS/macOS 使用
   /// CoreBluetooth 的通知订阅接口；Linux 使用 BlueZ `StartNotify`/`StopNotify` 并监听
   /// `PropertiesChanged(Value)`；Windows 写入 CCCD 并监听 WinRT ValueChanged；Web 使用
   /// `startNotifications()`，不会直接写 CCCD。
-  Future<void> setCharacteristicNotification({
+  Future<void> setCharacteristicNotificationsEnabled({
     required String deviceId,
     required String serviceUuid,
     required String characteristicUuid,
-    required bool enable,
+    required bool enabled,
   }) {
     throw UnimplementedError(
-      'setCharacteristicNotification() has not been implemented.',
+      'setCharacteristicNotificationsEnabled() has not been implemented.',
     );
   }
 
   /// 监听 GATT 特征通知、指示或读值更新。
   ///
-  /// 无参数。需要先调用 [setCharacteristicNotification] 开启订阅。
-  Stream<BluetoothCharacteristicValue> get characteristicValues {
-    throw UnimplementedError('characteristicValues has not been implemented.');
+  /// 无参数。需要先调用 [setCharacteristicNotificationsEnabled] 开启订阅。
+  Stream<BluetoothCharacteristicValueEvent> get characteristicValueEvents {
+    throw UnimplementedError(
+      'characteristicValueEvents has not been implemented.',
+    );
   }
 
   /// 读取 GATT 描述符值。
@@ -381,7 +393,7 @@ abstract class FlutterBluetoothPluginPlatform extends PlatformInterface {
   /// - [characteristicUuid]：特征 UUID，无默认值。
   /// - [descriptorUuid]：描述符 UUID，无默认值。
   /// - [value]：要写入的字节数组，无默认值。Linux 使用 BlueZ `WriteValue`；Web 不允许通过
-  ///   CCCD 描述符写入订阅通知，请使用 [setCharacteristicNotification]。
+  ///   CCCD 描述符写入订阅通知，请使用 [setCharacteristicNotificationsEnabled]。
   Future<void> writeDescriptor({
     required String deviceId,
     required String serviceUuid,
@@ -395,8 +407,10 @@ abstract class FlutterBluetoothPluginPlatform extends PlatformInterface {
   /// 监听 GATT 描述符值变化。
   ///
   /// 无参数。通常由描述符读写操作触发。
-  Stream<BluetoothDescriptorValue> get descriptorValues {
-    throw UnimplementedError('descriptorValues has not been implemented.');
+  Stream<BluetoothDescriptorValueEvent> get descriptorValueEvents {
+    throw UnimplementedError(
+      'descriptorValueEvents has not been implemented.',
+    );
   }
 
   /// 读取远端设备 RSSI。
@@ -527,17 +541,17 @@ abstract class FlutterBluetoothPluginPlatform extends PlatformInterface {
   /// 监听配对/绑定状态变化。
   ///
   /// 无参数。当前主要由 Android/Linux 推送；iOS/macOS/Windows/Web 为空流。
-  Stream<BluetoothBondStateEvent> get bondState {
-    throw UnimplementedError('bondState has not been implemented.');
+  Stream<BluetoothBondStateEvent> get bondStateChanges {
+    throw UnimplementedError('bondStateChanges has not been implemented.');
   }
 
   /// 判断当前平台是否支持 BLE 外设/广播模式。
   ///
   /// 无参数。Android 需要设备支持 BLE advertiser；iOS/macOS 返回支持 CoreBluetooth 外设模式；
   /// Linux/Windows 当前未实现本地 GATT Server/广播并返回 `false`；Web 返回 `false`。
-  Future<bool> isPeripheralSupported() {
+  Future<bool> isPeripheralModeSupported() {
     throw UnimplementedError(
-      'isPeripheralSupported() has not been implemented.',
+      'isPeripheralModeSupported() has not been implemented.',
     );
   }
 
@@ -575,8 +589,10 @@ abstract class FlutterBluetoothPluginPlatform extends PlatformInterface {
   /// 监听 BLE 广播状态。
   ///
   /// 无参数。可用于获取广播启动成功、停止或错误信息。
-  Stream<BluetoothAdvertisingStateEvent> get advertisingState {
-    throw UnimplementedError('advertisingState has not been implemented.');
+  Stream<BluetoothAdvertisingStateEvent> get advertisingStateChanges {
+    throw UnimplementedError(
+      'advertisingStateChanges has not been implemented.',
+    );
   }
 
   /// 设置本地 GATT Server 服务列表。
@@ -643,9 +659,11 @@ abstract class FlutterBluetoothPluginPlatform extends PlatformInterface {
   /// 监听本地 GATT Server 请求和状态事件。
   ///
   /// 无参数。事件包含连接、服务添加、读写、订阅、通知发送等平台事件；Android 事件更完整，
+  /// 事件类型见 [BluetoothGattServerEventType]；连接事件还提供
+  /// [BluetoothGattServerEvent.connectionState]、`status` 和 `message`。
   /// iOS/macOS 主要包含读写和订阅事件；Linux/Windows/Web 为空流。
-  Stream<BluetoothGattServerRequest> get gattServerRequests {
-    throw UnimplementedError('gattServerRequests has not been implemented.');
+  Stream<BluetoothGattServerEvent> get gattServerEvents {
+    throw UnimplementedError('gattServerEvents has not been implemented.');
   }
 
   /// 连接 Android Classic Bluetooth RFCOMM 设备。
@@ -718,16 +736,16 @@ abstract class FlutterBluetoothPluginPlatform extends PlatformInterface {
   /// 监听 Classic Bluetooth 连接状态。
   ///
   /// 无参数。仅 Android 推送事件；iOS/macOS/Linux/Windows/Web 为空流。
-  Stream<BluetoothClassicConnectionEvent> get classicConnectionState {
+  Stream<BluetoothClassicConnectionEvent> get classicConnectionStateChanges {
     throw UnimplementedError(
-      'classicConnectionState has not been implemented.',
+      'classicConnectionStateChanges has not been implemented.',
     );
   }
 
   /// 监听 Classic Bluetooth 收到的数据。
   ///
   /// 无参数。仅 Android 推送事件；iOS/macOS/Linux/Windows/Web 为空流。
-  Stream<BluetoothClassicDataEvent> get classicData {
-    throw UnimplementedError('classicData has not been implemented.');
+  Stream<BluetoothClassicDataEvent> get classicDataEvents {
+    throw UnimplementedError('classicDataEvents has not been implemented.');
   }
 }

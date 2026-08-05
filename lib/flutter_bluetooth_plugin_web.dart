@@ -137,11 +137,12 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
   final StreamController<BluetoothConnectionStateEvent>
       _connectionStateController =
       StreamController<BluetoothConnectionStateEvent>.broadcast();
-  final StreamController<BluetoothCharacteristicValue>
-      _characteristicValuesController =
-      StreamController<BluetoothCharacteristicValue>.broadcast();
-  final StreamController<BluetoothDescriptorValue> _descriptorValuesController =
-      StreamController<BluetoothDescriptorValue>.broadcast();
+  final StreamController<BluetoothCharacteristicValueEvent>
+      _characteristicValueEventsController =
+      StreamController<BluetoothCharacteristicValueEvent>.broadcast();
+  final StreamController<BluetoothDescriptorValueEvent>
+      _descriptorValueEventsController =
+      StreamController<BluetoothDescriptorValueEvent>.broadcast();
 
   final Map<String, _WebBluetoothDevice> _knownDevices =
       <String, _WebBluetoothDevice>{};
@@ -151,8 +152,16 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
       <String, List<_WebBluetoothRemoteGATTService>>{};
   final Map<String, web.EventListener> _disconnectListeners =
       <String, web.EventListener>{};
-  final Map<String, web.EventListener> _notificationListeners =
-      <String, web.EventListener>{};
+  final Map<
+      String,
+      ({
+        _WebBluetoothRemoteGATTCharacteristic characteristic,
+        web.EventListener listener,
+      })> _notificationSubscriptions = <String,
+      ({
+    _WebBluetoothRemoteGATTCharacteristic characteristic,
+    web.EventListener listener,
+  })>{};
 
   web.EventListener? _availabilityListener;
   bool _isSelectingDevice = false;
@@ -229,11 +238,11 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
   @override
   Future<bool> setAdapterName(String name) async => false;
 
-  /// 实现 [FlutterBluetoothPluginPlatform.adapterState]。
+  /// 实现 [FlutterBluetoothPluginPlatform.adapterStateChanges]。
   ///
   /// 订阅时先发送当前映射状态，随后转发浏览器 availabilitychanged 事件。
   @override
-  Stream<BluetoothAdapterState> get adapterState async* {
+  Stream<BluetoothAdapterState> get adapterStateChanges async* {
     yield await getAdapterState();
     yield* _adapterStateController.stream;
   }
@@ -308,11 +317,15 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
           device: _deviceFromWeb(device),
           rssi: 0,
           localName: device.name,
-          serviceUuids: serviceUuids,
+          // The chooser filter is not proof that the UUID was advertised.
+          // Web Bluetooth does not expose the selected advertisement payload.
+          serviceUuids: const <String>[],
           raw: <String, dynamic>{
             'platform': 'web',
             'chooserResult': true,
-            'allowDuplicatesIgnored': allowDuplicates,
+            'requestedServiceUuids': serviceUuids,
+            'allowDuplicatesIgnored': true,
+            'allowDuplicatesRequested': allowDuplicates,
             'timeoutIgnored': timeout != null,
             'scanMode': scanMode.name,
           },
@@ -428,6 +441,7 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
   Future<void> disconnect(String deviceId) async {
     final device = _knownDevices[deviceId];
     final gatt = device?.gatt ?? _gattServers[deviceId];
+    _removeNotificationSubscriptions(deviceId);
     gatt?.disconnect();
     _gattServers.remove(deviceId);
     _serviceCache.remove(deviceId);
@@ -445,11 +459,11 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
         : BluetoothConnectionState.disconnected;
   }
 
-  /// 实现 [FlutterBluetoothPluginPlatform.connectionState]。
+  /// 实现 [FlutterBluetoothPluginPlatform.connectionStateChanges]。
   ///
   /// Web 端推送本插件发起连接/断开以及浏览器 gattserverdisconnected 事件。
   @override
-  Stream<BluetoothConnectionStateEvent> get connectionState {
+  Stream<BluetoothConnectionStateEvent> get connectionStateChanges {
     return _connectionStateController.stream;
   }
 
@@ -484,8 +498,8 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
       characteristicUuid: characteristicUuid,
     );
     final bytes = _bytesFromDataView(await characteristic.readValue().toDart);
-    _characteristicValuesController.add(
-      BluetoothCharacteristicValue(
+    _characteristicValueEventsController.add(
+      BluetoothCharacteristicValueEvent(
         deviceId: deviceId,
         serviceUuid: serviceUuid,
         characteristicUuid: characteristicUuid,
@@ -526,38 +540,40 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
     await characteristic.writeValue(data).toDart;
   }
 
-  /// 实现 [FlutterBluetoothPluginPlatform.setCharacteristicNotification]。
+  /// 实现 [FlutterBluetoothPluginPlatform.setCharacteristicNotificationsEnabled]。
   ///
   /// Web 通过 startNotifications/stopNotifications 管理订阅，不直接写 CCCD。
   @override
-  Future<void> setCharacteristicNotification({
+  Future<void> setCharacteristicNotificationsEnabled({
     required String deviceId,
     required String serviceUuid,
     required String characteristicUuid,
-    required bool enable,
+    required bool enabled,
   }) async {
     final key = _characteristicKey(deviceId, serviceUuid, characteristicUuid);
+    final existing = _notificationSubscriptions.remove(key);
+    if (existing != null) {
+      existing.characteristic.removeEventListener(
+        'characteristicvaluechanged',
+        existing.listener,
+      );
+    }
+
     final characteristic = await _characteristic(
       deviceId: deviceId,
       serviceUuid: serviceUuid,
       characteristicUuid: characteristicUuid,
     );
 
-    final existing = _notificationListeners.remove(key);
-    if (existing != null) {
-      characteristic.removeEventListener(
-          'characteristicvaluechanged', existing);
-    }
-
-    if (!enable) {
+    if (!enabled) {
       await characteristic.stopNotifications().toDart;
       return;
     }
 
     final listener = ((web.Event event) {
       final bytes = _bytesFromDataView(characteristic.value);
-      _characteristicValuesController.add(
-        BluetoothCharacteristicValue(
+      _characteristicValueEventsController.add(
+        BluetoothCharacteristicValueEvent(
           deviceId: deviceId,
           serviceUuid: serviceUuid,
           characteristicUuid: characteristicUuid,
@@ -567,23 +583,29 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
     }).toJS;
 
     characteristic.addEventListener('characteristicvaluechanged', listener);
-    _notificationListeners[key] = listener;
+    _notificationSubscriptions[key] = (
+      characteristic: characteristic,
+      listener: listener,
+    );
     try {
       await characteristic.startNotifications().toDart;
     } catch (_) {
       characteristic.removeEventListener(
           'characteristicvaluechanged', listener);
-      _notificationListeners.remove(key);
+      final subscription = _notificationSubscriptions[key];
+      if (subscription != null && identical(subscription.listener, listener)) {
+        _notificationSubscriptions.remove(key);
+      }
       rethrow;
     }
   }
 
-  /// 实现 [FlutterBluetoothPluginPlatform.characteristicValues]。
+  /// 实现 [FlutterBluetoothPluginPlatform.characteristicValueEvents]。
   ///
   /// Web 端包含特征 readValue 结果和通知事件。
   @override
-  Stream<BluetoothCharacteristicValue> get characteristicValues {
-    return _characteristicValuesController.stream;
+  Stream<BluetoothCharacteristicValueEvent> get characteristicValueEvents {
+    return _characteristicValueEventsController.stream;
   }
 
   /// 实现 [FlutterBluetoothPluginPlatform.readDescriptor]。
@@ -603,8 +625,8 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
       descriptorUuid: descriptorUuid,
     );
     final bytes = _bytesFromDataView(await descriptor.readValue().toDart);
-    _descriptorValuesController.add(
-      BluetoothDescriptorValue(
+    _descriptorValueEventsController.add(
+      BluetoothDescriptorValueEvent(
         deviceId: deviceId,
         serviceUuid: serviceUuid,
         characteristicUuid: characteristicUuid,
@@ -617,7 +639,7 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
 
   /// 实现 [FlutterBluetoothPluginPlatform.writeDescriptor]。
   ///
-  /// Web 不允许通过描述符写入来订阅通知；请使用 [setCharacteristicNotification]。
+  /// Web 不允许通过描述符写入来订阅通知；请使用 [setCharacteristicNotificationsEnabled]。
   @override
   Future<void> writeDescriptor({
     required String deviceId,
@@ -633,8 +655,8 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
       descriptorUuid: descriptorUuid,
     );
     await descriptor.writeValue(value.toJS).toDart;
-    _descriptorValuesController.add(
-      BluetoothDescriptorValue(
+    _descriptorValueEventsController.add(
+      BluetoothDescriptorValueEvent(
         deviceId: deviceId,
         serviceUuid: serviceUuid,
         characteristicUuid: characteristicUuid,
@@ -644,12 +666,12 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
     );
   }
 
-  /// 实现 [FlutterBluetoothPluginPlatform.descriptorValues]。
+  /// 实现 [FlutterBluetoothPluginPlatform.descriptorValueEvents]。
   ///
   /// Web 端包含描述符 readValue/writeValue 后的本地事件。
   @override
-  Stream<BluetoothDescriptorValue> get descriptorValues {
-    return _descriptorValuesController.stream;
+  Stream<BluetoothDescriptorValueEvent> get descriptorValueEvents {
+    return _descriptorValueEventsController.stream;
   }
 
   /// 实现 [FlutterBluetoothPluginPlatform.readRssi]。
@@ -747,19 +769,19 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
   @override
   Future<bool> removeBond(String deviceId) async => false;
 
-  /// 实现 [FlutterBluetoothPluginPlatform.bondState]。
+  /// 实现 [FlutterBluetoothPluginPlatform.bondStateChanges]。
   ///
   /// Web Bluetooth 不推送系统配对状态。
   @override
-  Stream<BluetoothBondStateEvent> get bondState {
+  Stream<BluetoothBondStateEvent> get bondStateChanges {
     return const Stream<BluetoothBondStateEvent>.empty();
   }
 
-  /// 实现 [FlutterBluetoothPluginPlatform.isPeripheralSupported]。
+  /// 实现 [FlutterBluetoothPluginPlatform.isPeripheralModeSupported]。
   ///
   /// Web Bluetooth 不支持 BLE 外设/广播模式。
   @override
-  Future<bool> isPeripheralSupported() async => false;
+  Future<bool> isPeripheralModeSupported() async => false;
 
   /// 实现 [FlutterBluetoothPluginPlatform.startAdvertising]。
   ///
@@ -782,11 +804,11 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
   @override
   Future<void> stopAdvertising() async {}
 
-  /// 实现 [FlutterBluetoothPluginPlatform.advertisingState]。
+  /// 实现 [FlutterBluetoothPluginPlatform.advertisingStateChanges]。
   ///
   /// Web Bluetooth 不支持 BLE 外设/广播模式。
   @override
-  Stream<BluetoothAdvertisingStateEvent> get advertisingState {
+  Stream<BluetoothAdvertisingStateEvent> get advertisingStateChanges {
     return const Stream<BluetoothAdvertisingStateEvent>.empty();
   }
 
@@ -832,12 +854,12 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
     return false;
   }
 
-  /// 实现 [FlutterBluetoothPluginPlatform.gattServerRequests]。
+  /// 实现 [FlutterBluetoothPluginPlatform.gattServerEvents]。
   ///
   /// Web Bluetooth 不支持本地 GATT Server。
   @override
-  Stream<BluetoothGattServerRequest> get gattServerRequests {
-    return const Stream<BluetoothGattServerRequest>.empty();
+  Stream<BluetoothGattServerEvent> get gattServerEvents {
+    return const Stream<BluetoothGattServerEvent>.empty();
   }
 
   /// 实现 [FlutterBluetoothPluginPlatform.connectClassic]。
@@ -885,19 +907,19 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
     throw UnsupportedError('Classic Bluetooth is not supported on web.');
   }
 
-  /// 实现 [FlutterBluetoothPluginPlatform.classicConnectionState]。
+  /// 实现 [FlutterBluetoothPluginPlatform.classicConnectionStateChanges]。
   ///
   /// Web Bluetooth 不支持 Classic Bluetooth/RFCOMM。
   @override
-  Stream<BluetoothClassicConnectionEvent> get classicConnectionState {
+  Stream<BluetoothClassicConnectionEvent> get classicConnectionStateChanges {
     return const Stream<BluetoothClassicConnectionEvent>.empty();
   }
 
-  /// 实现 [FlutterBluetoothPluginPlatform.classicData]。
+  /// 实现 [FlutterBluetoothPluginPlatform.classicDataEvents]。
   ///
   /// Web Bluetooth 不支持 Classic Bluetooth/RFCOMM。
   @override
-  Stream<BluetoothClassicDataEvent> get classicData {
+  Stream<BluetoothClassicDataEvent> get classicDataEvents {
     return const Stream<BluetoothClassicDataEvent>.empty();
   }
 
@@ -1033,6 +1055,7 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
     }
 
     final listener = ((web.Event event) {
+      _removeNotificationSubscriptions(deviceId);
       _gattServers.remove(deviceId);
       _serviceCache.remove(deviceId);
       _sendConnectionState(deviceId, BluetoothConnectionState.disconnected);
@@ -1046,7 +1069,7 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
     return BluetoothDevice(
       id: device.id,
       name: device.name,
-      type: 'ble',
+      deviceType: BluetoothDeviceType.ble,
       isConnected: gatt?.connected == true,
       raw: <String, dynamic>{
         'platform': 'web',
@@ -1203,11 +1226,27 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
       return Uint8List(0);
     }
     final byteData = value.toDart;
-    return Uint8List.view(
-      byteData.buffer,
-      byteData.offsetInBytes,
-      byteData.lengthInBytes,
+    return Uint8List.fromList(
+      Uint8List.view(
+        byteData.buffer,
+        byteData.offsetInBytes,
+        byteData.lengthInBytes,
+      ),
     );
+  }
+
+  void _removeNotificationSubscriptions(String deviceId) {
+    final prefix = '$deviceId|';
+    final keys = _notificationSubscriptions.keys
+        .where((key) => key.startsWith(prefix))
+        .toList(growable: false);
+    for (final key in keys) {
+      final subscription = _notificationSubscriptions.remove(key);
+      subscription?.characteristic.removeEventListener(
+        'characteristicvaluechanged',
+        subscription.listener,
+      );
+    }
   }
 
   void _sendConnectionState(

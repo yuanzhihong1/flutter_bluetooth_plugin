@@ -27,6 +27,7 @@ struct PluginState {
   guint interfaces_added_subscription = 0;
   guint properties_changed_subscription = 0;
   guint scan_timeout_id = 0;
+  bool scanning = false;
   std::string adapter_path;
   std::unordered_set<std::string> notifying_characteristics;
 };
@@ -174,11 +175,14 @@ std::vector<std::string> get_string_list_arg(FlValue* args, const gchar* key) {
   return result;
 }
 
-std::vector<uint8_t> get_byte_list_arg(FlValue* args, const gchar* key) {
+std::optional<std::vector<uint8_t>> get_byte_list_arg(
+    FlValue* args, const gchar* key, GError** error) {
   std::vector<uint8_t> result;
   FlValue* value = lookup_arg(args, key);
   if (value == nullptr || fl_value_get_type(value) == FL_VALUE_TYPE_NULL) {
-    return result;
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                "Missing required byte payload: %s", key);
+    return std::nullopt;
   }
   if (fl_value_get_type(value) == FL_VALUE_TYPE_UINT8_LIST) {
     const size_t length = fl_value_get_length(value);
@@ -188,35 +192,9 @@ std::vector<uint8_t> get_byte_list_arg(FlValue* args, const gchar* key) {
     }
     return result;
   }
-  if (fl_value_get_type(value) == FL_VALUE_TYPE_INT32_LIST) {
-    const size_t length = fl_value_get_length(value);
-    const int32_t* bytes = fl_value_get_int32_list(value);
-    result.reserve(length);
-    for (size_t i = 0; bytes != nullptr && i < length; ++i) {
-      result.push_back(static_cast<uint8_t>(bytes[i]));
-    }
-    return result;
-  }
-  if (fl_value_get_type(value) == FL_VALUE_TYPE_INT64_LIST) {
-    const size_t length = fl_value_get_length(value);
-    const int64_t* bytes = fl_value_get_int64_list(value);
-    result.reserve(length);
-    for (size_t i = 0; bytes != nullptr && i < length; ++i) {
-      result.push_back(static_cast<uint8_t>(bytes[i]));
-    }
-    return result;
-  }
-  if (fl_value_get_type(value) == FL_VALUE_TYPE_LIST) {
-    const size_t length = fl_value_get_length(value);
-    result.reserve(length);
-    for (size_t i = 0; i < length; ++i) {
-      FlValue* item = fl_value_get_list_value(value, i);
-      if (fl_value_get_type(item) == FL_VALUE_TYPE_INT) {
-        result.push_back(static_cast<uint8_t>(fl_value_get_int(item)));
-      }
-    }
-  }
-  return result;
+  g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+              "Byte payload '%s' must be a Uint8List", key);
+  return std::nullopt;
 }
 
 FlValue* string_list_value(const std::vector<std::string>& values) {
@@ -503,7 +481,12 @@ FlValue* device_value(const gchar* path, GVariant* props) {
   map_set_take(device, "id", fl_value_new_string(address.empty() ? path : address.c_str()));
   map_set_take(device, "name", string_or_null(name.c_str()));
   map_set_take(device, "address", string_or_null(address.c_str()));
-  map_set_take(device, "type", fl_value_new_string("ble"));
+  const bool has_classic_metadata = has_property(props, "Class");
+  const bool has_ble_metadata = has_property(props, "Appearance");
+  const gchar* device_type = has_classic_metadata
+                                 ? (has_ble_metadata ? "dual" : "classic")
+                                 : "ble";
+  map_set_take(device, "type", fl_value_new_string(device_type));
   map_set_take(device, "isConnected", fl_value_new_bool(bool_property(props, "Connected")));
   map_set_take(device, "isBonded", fl_value_new_bool(bool_property(props, "Paired")));
 
@@ -511,6 +494,14 @@ FlValue* device_value(const gchar* path, GVariant* props) {
   const std::string address_type = string_property(props, "AddressType");
   if (!address_type.empty()) {
     map_set_take(raw, "addressType", fl_value_new_string(address_type.c_str()));
+  }
+  if (has_classic_metadata) {
+    map_set_take(raw, "classOfDevice",
+                 fl_value_new_int(int_property(props, "Class")));
+  }
+  if (has_ble_metadata) {
+    map_set_take(raw, "appearance",
+                 fl_value_new_int(int_property(props, "Appearance")));
   }
   map_set_take(raw, "servicesResolved", fl_value_new_bool(bool_property(props, "ServicesResolved")));
   map_set_take(device, "raw", raw);
@@ -763,16 +754,20 @@ std::string resolve_descriptor_path(FlutterBluetoothPlugin* self, FlValue* args,
   return descriptor_path;
 }
 
-FlValue* descriptor_value(const gchar* path, GVariant* props) {
+FlValue* descriptor_value(const gchar* path, GVariant* props,
+                          const std::string& characteristic_uuid) {
   FlValue* descriptor = fl_value_new_map();
   map_set_take(descriptor, "uuid", fl_value_new_string(string_property(props, "UUID").c_str()));
-  map_set_take(descriptor, "characteristicUuid", fl_value_new_null());
+  map_set_take(descriptor, "characteristicUuid",
+               fl_value_new_string(characteristic_uuid.c_str()));
   map_set_take(descriptor, "value", bytes_value({}));
   map_set_take(descriptor, "raw", raw_value(path));
   return descriptor;
 }
 
-FlValue* descriptors_for_characteristic(GVariant* objects, const std::string& characteristic_path) {
+FlValue* descriptors_for_characteristic(
+    GVariant* objects, const std::string& characteristic_path,
+    const std::string& characteristic_uuid) {
   FlValue* list = fl_value_new_list();
   GVariantIter iter;
   const gchar* path = nullptr;
@@ -786,7 +781,8 @@ FlValue* descriptors_for_characteristic(GVariant* objects, const std::string& ch
       continue;
     }
     if (object_path_property(props, "Characteristic") == characteristic_path) {
-      fl_value_append_take(list, descriptor_value(path, props));
+      fl_value_append_take(
+          list, descriptor_value(path, props, characteristic_uuid));
     }
   }
   return list;
@@ -795,12 +791,16 @@ FlValue* descriptors_for_characteristic(GVariant* objects, const std::string& ch
 FlValue* characteristic_value(GVariant* objects, const gchar* path, GVariant* props,
                               const std::string& service_uuid) {
   FlValue* characteristic = fl_value_new_map();
-  map_set_take(characteristic, "uuid", fl_value_new_string(string_property(props, "UUID").c_str()));
+  const std::string characteristic_uuid = string_property(props, "UUID");
+  map_set_take(characteristic, "uuid",
+               fl_value_new_string(characteristic_uuid.c_str()));
   map_set_take(characteristic, "serviceUuid", fl_value_new_string(service_uuid.c_str()));
   map_set_take(characteristic, "properties", string_list_value(string_array_property(props, "Flags")));
   map_set_take(characteristic, "permissions", string_list_value({}));
   map_set_take(characteristic, "value", bytes_value({}));
-  map_set_take(characteristic, "descriptors", descriptors_for_characteristic(objects, path));
+  map_set_take(characteristic, "descriptors",
+               descriptors_for_characteristic(objects, path,
+                                              characteristic_uuid));
   map_set_take(characteristic, "raw", raw_value(path));
   return characteristic;
 }
@@ -920,6 +920,9 @@ void send_bond_state_event(FlutterBluetoothPlugin* self, const gchar* path, bool
 
 void send_scan_result_for_device(FlutterBluetoothPlugin* self, const gchar* path,
                                  GVariant* props) {
+  if (self->state == nullptr || !self->state->scanning) {
+    return;
+  }
   if (props == nullptr) {
     g_autoptr(GVariant) fetched = get_interface_properties(self, path, kDeviceInterface, nullptr);
     if (fetched == nullptr) {
@@ -1022,6 +1025,19 @@ void properties_changed_cb(GDBusConnection*, const gchar*, const gchar* object_p
   g_autoptr(GVariant) invalidated_auto = invalidated;
 
   if (g_strcmp0(interface, kAdapterInterface) == 0) {
+    g_autoptr(GVariant) discovering =
+        lookup_property_value(changed, "Discovering");
+    g_autoptr(GVariant) powered = lookup_property_value(changed, "Powered");
+    if (discovering != nullptr &&
+        g_variant_is_of_type(discovering, G_VARIANT_TYPE_BOOLEAN) &&
+        !g_variant_get_boolean(discovering)) {
+      self->state->scanning = false;
+    }
+    if (powered != nullptr &&
+        g_variant_is_of_type(powered, G_VARIANT_TYPE_BOOLEAN) &&
+        !g_variant_get_boolean(powered)) {
+      self->state->scanning = false;
+    }
     if (has_property(changed, "Powered") || has_property(changed, "Discovering")) {
       send_adapter_state_event(self);
     }
@@ -1160,14 +1176,7 @@ FlMethodResponse* adapter_info_response(FlutterBluetoothPlugin* self) {
 }
 
 FlMethodResponse* is_scanning_response(FlutterBluetoothPlugin* self) {
-  g_autoptr(GError) error = nullptr;
-  std::string adapter = find_adapter_path(self, &error);
-  bool discovering = false;
-  if (!adapter.empty()) {
-    g_autoptr(GVariant) props = get_interface_properties(self, adapter.c_str(), kAdapterInterface, nullptr);
-    discovering = bool_property(props, "Discovering");
-  }
-  g_autoptr(FlValue) result = fl_value_new_bool(discovering);
+  g_autoptr(FlValue) result = fl_value_new_bool(self->state->scanning);
   return success_response(result);
 }
 
@@ -1235,6 +1244,8 @@ FlMethodResponse* start_scan_response(FlutterBluetoothPlugin* self, FlValue* arg
     return error_response(kBluetoothUnavailableCode, "No BlueZ Bluetooth adapter is available.");
   }
 
+  stop_scan_internal(self);
+
   std::string scan_mode = get_string_arg(args, "scanMode").value_or("ble");
   const bool allow_duplicates = get_bool_arg(args, "allowDuplicates", false);
   const std::vector<std::string> service_uuids = get_string_list_arg(args, "serviceUuids");
@@ -1266,6 +1277,7 @@ FlMethodResponse* start_scan_response(FlutterBluetoothPlugin* self, FlValue* arg
                       g_variant_new("()"), &error)) {
     return error_from_gerror(kOperationFailedCode, error);
   }
+  self->state->scanning = true;
 
   if (self->state->scan_timeout_id != 0) {
     g_source_remove(self->state->scan_timeout_id);
@@ -1290,6 +1302,7 @@ void stop_scan_internal(FlutterBluetoothPlugin* self) {
   if (self->state == nullptr) {
     return;
   }
+  self->state->scanning = false;
   if (self->state->scan_timeout_id != 0) {
     g_source_remove(self->state->scan_timeout_id);
     self->state->scan_timeout_id = 0;
@@ -1449,11 +1462,17 @@ FlMethodResponse* write_characteristic_response(FlutterBluetoothPlugin* self, Fl
                                  : kOperationFailedCode,
                              error);
   }
-  std::vector<uint8_t> bytes = get_byte_list_arg(args, "value");
+  auto bytes = get_byte_list_arg(args, "value", &error);
+  if (!bytes) {
+    return error_from_gerror(kInvalidArgumentsCode, error);
+  }
   const std::string write_type = get_string_arg(args, "writeType").value_or("withResponse");
+  if (write_type != "withResponse" && write_type != "withoutResponse") {
+    return error_response(kInvalidArgumentsCode, "Invalid writeType.");
+  }
   const gchar* bluez_type = write_type == "withoutResponse" ? "command" : "request";
   if (!call_no_result(self, path.c_str(), kGattCharacteristicInterface, "WriteValue",
-                      g_variant_new("(@ay@a{sv})", bytes_variant(bytes), options_with_type(bluez_type)),
+                      g_variant_new("(@ay@a{sv})", bytes_variant(*bytes), options_with_type(bluez_type)),
                       &error)) {
     return error_from_gerror(kOperationFailedCode, error);
   }
@@ -1522,13 +1541,16 @@ FlMethodResponse* write_descriptor_response(FlutterBluetoothPlugin* self, FlValu
                                  : kOperationFailedCode,
                              error);
   }
-  std::vector<uint8_t> bytes = get_byte_list_arg(args, "value");
+  auto bytes = get_byte_list_arg(args, "value", &error);
+  if (!bytes) {
+    return error_from_gerror(kInvalidArgumentsCode, error);
+  }
   if (!call_no_result(self, path.c_str(), kGattDescriptorInterface, "WriteValue",
-                      g_variant_new("(@ay@a{sv})", bytes_variant(bytes), empty_options()),
+                      g_variant_new("(@ay@a{sv})", bytes_variant(*bytes), empty_options()),
                       &error)) {
     return error_from_gerror(kOperationFailedCode, error);
   }
-  send_descriptor_value_event(self, path, bytes);
+  send_descriptor_value_event(self, path, *bytes);
   return success_response();
 }
 

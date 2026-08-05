@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'flutter_bluetooth_plugin_models.dart';
 import 'flutter_bluetooth_plugin_platform_interface.dart';
+import 'src/flutter_bluetooth_plugin_validation.dart';
 
 /// 基于 Flutter MethodChannel 的默认平台实现。
 ///
@@ -27,8 +29,16 @@ class MethodChannelFlutterBluetoothPlugin
 
   Stream<Map<String, dynamic>> get _eventStream {
     _events ??= eventChannel.receiveBroadcastStream().map((Object? event) {
-      return Map<String, dynamic>.from(event as Map<dynamic, dynamic>);
-    }).asBroadcastStream();
+      final payload = _asStringMap(
+        event,
+        context: 'event channel payload',
+      );
+      _requiredStringFromPlatform(
+        payload['type'],
+        context: 'event channel payload.type',
+      );
+      return payload;
+    });
     return _events!;
   }
 
@@ -37,10 +47,13 @@ class MethodChannelFlutterBluetoothPlugin
   /// 参数、默认值、平台差异和推荐值见平台接口文档。
   @override
   Future<String?> getPlatformVersion() async {
-    final version = await methodChannel.invokeMethod<String>(
+    final version = await methodChannel.invokeMethod<Object?>(
       'getPlatformVersion',
     );
-    return version;
+    return _nullableStringFromPlatform(
+      version,
+      context: 'getPlatformVersion response',
+    );
   }
 
   /// 实现 [FlutterBluetoothPluginPlatform.isSupported]。
@@ -48,7 +61,10 @@ class MethodChannelFlutterBluetoothPlugin
   /// 参数、默认值、平台差异和推荐值见平台接口文档。
   @override
   Future<bool> isSupported() async {
-    return await methodChannel.invokeMethod<bool>('isSupported') ?? false;
+    return _boolFromPlatform(
+      await methodChannel.invokeMethod<Object?>('isSupported'),
+      context: 'isSupported response',
+    );
   }
 
   /// 实现 [FlutterBluetoothPluginPlatform.getAdapterState]。
@@ -56,8 +72,13 @@ class MethodChannelFlutterBluetoothPlugin
   /// 参数、默认值、平台差异和推荐值见平台接口文档。
   @override
   Future<BluetoothAdapterState> getAdapterState() async {
-    final state = await methodChannel.invokeMethod<String>('getAdapterState');
-    return bluetoothAdapterStateFromString(state);
+    final state = await methodChannel.invokeMethod<Object?>('getAdapterState');
+    return bluetoothAdapterStateFromString(
+      _requiredStringFromPlatform(
+        state,
+        context: 'getAdapterState response',
+      ),
+    );
   }
 
   /// 实现 [FlutterBluetoothPluginPlatform.getAdapterInfo]。
@@ -65,10 +86,12 @@ class MethodChannelFlutterBluetoothPlugin
   /// 参数、默认值、平台差异和推荐值见平台接口文档。
   @override
   Future<BluetoothAdapterInfo> getAdapterInfo() async {
-    final response = await methodChannel.invokeMapMethod<String, dynamic>(
+    final response = await methodChannel.invokeMethod<Object?>(
       'getAdapterInfo',
     );
-    return BluetoothAdapterInfo.fromMap(response ?? <String, dynamic>{});
+    return BluetoothAdapterInfo.fromMap(
+      _asStringMap(response, context: 'getAdapterInfo response'),
+    );
   }
 
   /// 实现 [FlutterBluetoothPluginPlatform.isScanning]。
@@ -76,7 +99,10 @@ class MethodChannelFlutterBluetoothPlugin
   /// 参数、默认值、平台差异和推荐值见平台接口文档。
   @override
   Future<bool> isScanning() async {
-    return await methodChannel.invokeMethod<bool>('isScanning') ?? false;
+    return _boolFromPlatform(
+      await methodChannel.invokeMethod<Object?>('isScanning'),
+      context: 'isScanning response',
+    );
   }
 
   /// 实现 [FlutterBluetoothPluginPlatform.setAdapterName]。
@@ -84,21 +110,28 @@ class MethodChannelFlutterBluetoothPlugin
   /// 参数、默认值、平台差异和推荐值见平台接口文档。
   @override
   Future<bool> setAdapterName(String name) async {
-    return await methodChannel.invokeMethod<bool>(
-          'setAdapterName',
-          <String, dynamic>{'name': name},
-        ) ??
-        false;
+    BluetoothArgumentValidator.nonEmpty(name, 'name');
+    return _boolFromPlatform(
+      await methodChannel.invokeMethod<Object?>(
+        'setAdapterName',
+        <String, dynamic>{'name': name},
+      ),
+      context: 'setAdapterName response',
+    );
   }
 
-  /// 实现 [FlutterBluetoothPluginPlatform.adapterState]。
+  /// 实现 [FlutterBluetoothPluginPlatform.adapterStateChanges]。
   ///
   /// 参数、默认值、平台差异和推荐值见平台接口文档。
   @override
-  Stream<BluetoothAdapterState> get adapterState {
+  Stream<BluetoothAdapterState> get adapterStateChanges {
     return _eventStream.where((event) => event['type'] == 'adapterState').map(
-          (event) =>
-              bluetoothAdapterStateFromString(event['state']?.toString()),
+          (event) => bluetoothAdapterStateFromString(
+            _nullableStringFromPlatform(
+              event['state'],
+              context: 'adapterState event.state',
+            ),
+          ),
         );
   }
 
@@ -107,7 +140,7 @@ class MethodChannelFlutterBluetoothPlugin
   /// 参数、默认值、平台差异和推荐值见平台接口文档。
   @override
   Future<Map<String, BluetoothPermissionStatus>> checkPermissions() async {
-    final response = await methodChannel.invokeMapMethod<String, dynamic>(
+    final response = await methodChannel.invokeMethod<Object?>(
       'checkPermissions',
     );
     return _permissionMapFromPlatform(response);
@@ -118,7 +151,7 @@ class MethodChannelFlutterBluetoothPlugin
   /// 参数、默认值、平台差异和推荐值见平台接口文档。
   @override
   Future<Map<String, BluetoothPermissionStatus>> requestPermissions() async {
-    final response = await methodChannel.invokeMapMethod<String, dynamic>(
+    final response = await methodChannel.invokeMethod<Object?>(
       'requestPermissions',
     );
     return _permissionMapFromPlatform(response);
@@ -129,7 +162,10 @@ class MethodChannelFlutterBluetoothPlugin
   /// 参数、默认值、平台差异和推荐值见平台接口文档。
   @override
   Future<bool> requestEnable() async {
-    return await methodChannel.invokeMethod<bool>('requestEnable') ?? false;
+    return _boolFromPlatform(
+      await methodChannel.invokeMethod<Object?>('requestEnable'),
+      context: 'requestEnable response',
+    );
   }
 
   /// 实现 [FlutterBluetoothPluginPlatform.openBluetoothSettings]。
@@ -150,6 +186,8 @@ class MethodChannelFlutterBluetoothPlugin
     bool allowDuplicates = false,
     BluetoothScanMode scanMode = BluetoothScanMode.ble,
   }) async {
+    BluetoothArgumentValidator.nonEmptyItems(serviceUuids, 'serviceUuids');
+    BluetoothArgumentValidator.positiveTimeout(timeout, 'timeout');
     await methodChannel.invokeMethod<void>('startScan', <String, dynamic>{
       'serviceUuids': serviceUuids,
       'timeoutMs': timeout?.inMilliseconds,
@@ -176,12 +214,20 @@ class MethodChannelFlutterBluetoothPlugin
         .map(BluetoothScanResult.fromMap);
   }
 
+  /// 实现 [FlutterBluetoothPluginPlatform.scanErrors]。
+  @override
+  Stream<BluetoothScanError> get scanErrors {
+    return _eventStream
+        .where((event) => event['type'] == 'scanError')
+        .map(BluetoothScanError.fromMap);
+  }
+
   /// 实现 [FlutterBluetoothPluginPlatform.getBondedDevices]。
   ///
   /// 参数、默认值、平台差异和推荐值见平台接口文档。
   @override
   Future<List<BluetoothDevice>> getBondedDevices() async {
-    final response = await methodChannel.invokeListMethod<dynamic>(
+    final response = await methodChannel.invokeMethod<Object?>(
       'getBondedDevices',
     );
     return _deviceListFromPlatform(response);
@@ -194,7 +240,8 @@ class MethodChannelFlutterBluetoothPlugin
   Future<List<BluetoothDevice>> getConnectedDevices({
     List<String> serviceUuids = const <String>[],
   }) async {
-    final response = await methodChannel.invokeListMethod<dynamic>(
+    BluetoothArgumentValidator.nonEmptyItems(serviceUuids, 'serviceUuids');
+    final response = await methodChannel.invokeMethod<Object?>(
       'getConnectedDevices',
       <String, dynamic>{'serviceUuids': serviceUuids},
     );
@@ -206,14 +253,19 @@ class MethodChannelFlutterBluetoothPlugin
   /// 参数、默认值、平台差异和推荐值见平台接口文档。
   @override
   Future<BluetoothDevice?> getDevice(String deviceId) async {
-    final response = await methodChannel.invokeMapMethod<String, dynamic>(
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
+    final response = await methodChannel.invokeMethod<Object?>(
       'getDevice',
       <String, dynamic>{'deviceId': deviceId},
     );
-    if (response == null || response.isEmpty) {
+    if (response == null) {
       return null;
     }
-    return BluetoothDevice.fromMap(response);
+    final device = _asStringMap(response, context: 'getDevice response');
+    if (device.isEmpty) {
+      return null;
+    }
+    return BluetoothDevice.fromMap(device);
   }
 
   /// 实现 [FlutterBluetoothPluginPlatform.getDevices]。
@@ -221,7 +273,8 @@ class MethodChannelFlutterBluetoothPlugin
   /// 参数、默认值、平台差异和推荐值见平台接口文档。
   @override
   Future<List<BluetoothDevice>> getDevices(List<String> deviceIds) async {
-    final response = await methodChannel.invokeListMethod<dynamic>(
+    BluetoothArgumentValidator.nonEmptyItems(deviceIds, 'deviceIds');
+    final response = await methodChannel.invokeMethod<Object?>(
       'getDevices',
       <String, dynamic>{'deviceIds': deviceIds},
     );
@@ -237,6 +290,8 @@ class MethodChannelFlutterBluetoothPlugin
     bool autoConnect = false,
     Duration? timeout,
   }) async {
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
+    BluetoothArgumentValidator.positiveTimeout(timeout, 'timeout');
     await methodChannel.invokeMethod<void>('connect', <String, dynamic>{
       'deviceId': deviceId,
       'autoConnect': autoConnect,
@@ -249,6 +304,7 @@ class MethodChannelFlutterBluetoothPlugin
   /// 参数、默认值、平台差异和推荐值见平台接口文档。
   @override
   Future<void> disconnect(String deviceId) async {
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
     await methodChannel.invokeMethod<void>('disconnect', <String, dynamic>{
       'deviceId': deviceId,
     });
@@ -259,18 +315,24 @@ class MethodChannelFlutterBluetoothPlugin
   /// 参数、默认值、平台差异和推荐值见平台接口文档。
   @override
   Future<BluetoothConnectionState> getConnectionState(String deviceId) async {
-    final state = await methodChannel.invokeMethod<String>(
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
+    final state = await methodChannel.invokeMethod<Object?>(
       'getConnectionState',
       <String, dynamic>{'deviceId': deviceId},
     );
-    return bluetoothConnectionStateFromString(state);
+    return bluetoothConnectionStateFromString(
+      _requiredStringFromPlatform(
+        state,
+        context: 'getConnectionState response',
+      ),
+    );
   }
 
-  /// 实现 [FlutterBluetoothPluginPlatform.connectionState]。
+  /// 实现 [FlutterBluetoothPluginPlatform.connectionStateChanges]。
   ///
   /// 参数、默认值、平台差异和推荐值见平台接口文档。
   @override
-  Stream<BluetoothConnectionStateEvent> get connectionState {
+  Stream<BluetoothConnectionStateEvent> get connectionStateChanges {
     return _eventStream
         .where((event) => event['type'] == 'connectionState')
         .map(BluetoothConnectionStateEvent.fromMap);
@@ -281,11 +343,12 @@ class MethodChannelFlutterBluetoothPlugin
   /// 参数、默认值、平台差异和推荐值见平台接口文档。
   @override
   Future<List<BluetoothGattService>> discoverServices(String deviceId) async {
-    final response = await methodChannel.invokeListMethod<dynamic>(
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
+    final response = await methodChannel.invokeMethod<Object?>(
       'discoverServices',
       <String, dynamic>{'deviceId': deviceId},
     );
-    return (response ?? const <dynamic>[])
+    return _listFromPlatform(response, context: 'discoverServices response')
         .map((item) => BluetoothGattService.fromMap(_asStringMap(item)))
         .toList(growable: false);
   }
@@ -299,6 +362,11 @@ class MethodChannelFlutterBluetoothPlugin
     required String serviceUuid,
     required String characteristicUuid,
   }) async {
+    _validateGattCharacteristicPath(
+      deviceId: deviceId,
+      serviceUuid: serviceUuid,
+      characteristicUuid: characteristicUuid,
+    );
     final response = await methodChannel.invokeMethod<Object?>(
       'readCharacteristic',
       <String, dynamic>{
@@ -321,43 +389,53 @@ class MethodChannelFlutterBluetoothPlugin
     required Uint8List value,
     BluetoothWriteType writeType = BluetoothWriteType.withResponse,
   }) async {
+    _validateGattCharacteristicPath(
+      deviceId: deviceId,
+      serviceUuid: serviceUuid,
+      characteristicUuid: characteristicUuid,
+    );
     await methodChannel
         .invokeMethod<void>('writeCharacteristic', <String, dynamic>{
       'deviceId': deviceId,
       'serviceUuid': serviceUuid,
       'characteristicUuid': characteristicUuid,
-      'value': value,
+      'value': Uint8List.fromList(value),
       'writeType': writeType.name,
     });
   }
 
-  /// 实现 [FlutterBluetoothPluginPlatform.setCharacteristicNotification]。
+  /// 实现 [FlutterBluetoothPluginPlatform.setCharacteristicNotificationsEnabled]。
   ///
   /// 参数、默认值、平台差异和推荐值见平台接口文档。
   @override
-  Future<void> setCharacteristicNotification({
+  Future<void> setCharacteristicNotificationsEnabled({
     required String deviceId,
     required String serviceUuid,
     required String characteristicUuid,
-    required bool enable,
+    required bool enabled,
   }) async {
+    _validateGattCharacteristicPath(
+      deviceId: deviceId,
+      serviceUuid: serviceUuid,
+      characteristicUuid: characteristicUuid,
+    );
     await methodChannel
         .invokeMethod<void>('setCharacteristicNotification', <String, dynamic>{
       'deviceId': deviceId,
       'serviceUuid': serviceUuid,
       'characteristicUuid': characteristicUuid,
-      'enable': enable,
+      'enable': enabled,
     });
   }
 
-  /// 实现 [FlutterBluetoothPluginPlatform.characteristicValues]。
+  /// 实现 [FlutterBluetoothPluginPlatform.characteristicValueEvents]。
   ///
   /// 参数、默认值、平台差异和推荐值见平台接口文档。
   @override
-  Stream<BluetoothCharacteristicValue> get characteristicValues {
+  Stream<BluetoothCharacteristicValueEvent> get characteristicValueEvents {
     return _eventStream
         .where((event) => event['type'] == 'characteristicValue')
-        .map(BluetoothCharacteristicValue.fromMap);
+        .map(BluetoothCharacteristicValueEvent.fromMap);
   }
 
   /// 实现 [FlutterBluetoothPluginPlatform.readDescriptor]。
@@ -370,6 +448,12 @@ class MethodChannelFlutterBluetoothPlugin
     required String characteristicUuid,
     required String descriptorUuid,
   }) async {
+    _validateGattDescriptorPath(
+      deviceId: deviceId,
+      serviceUuid: serviceUuid,
+      characteristicUuid: characteristicUuid,
+      descriptorUuid: descriptorUuid,
+    );
     final response = await methodChannel.invokeMethod<Object?>(
       'readDescriptor',
       <String, dynamic>{
@@ -393,23 +477,29 @@ class MethodChannelFlutterBluetoothPlugin
     required String descriptorUuid,
     required Uint8List value,
   }) async {
+    _validateGattDescriptorPath(
+      deviceId: deviceId,
+      serviceUuid: serviceUuid,
+      characteristicUuid: characteristicUuid,
+      descriptorUuid: descriptorUuid,
+    );
     await methodChannel.invokeMethod<void>('writeDescriptor', <String, dynamic>{
       'deviceId': deviceId,
       'serviceUuid': serviceUuid,
       'characteristicUuid': characteristicUuid,
       'descriptorUuid': descriptorUuid,
-      'value': value,
+      'value': Uint8List.fromList(value),
     });
   }
 
-  /// 实现 [FlutterBluetoothPluginPlatform.descriptorValues]。
+  /// 实现 [FlutterBluetoothPluginPlatform.descriptorValueEvents]。
   ///
   /// 参数、默认值、平台差异和推荐值见平台接口文档。
   @override
-  Stream<BluetoothDescriptorValue> get descriptorValues {
+  Stream<BluetoothDescriptorValueEvent> get descriptorValueEvents {
     return _eventStream
         .where((event) => event['type'] == 'descriptorValue')
-        .map(BluetoothDescriptorValue.fromMap);
+        .map(BluetoothDescriptorValueEvent.fromMap);
   }
 
   /// 实现 [FlutterBluetoothPluginPlatform.readRssi]。
@@ -417,10 +507,13 @@ class MethodChannelFlutterBluetoothPlugin
   /// 参数、默认值、平台差异和推荐值见平台接口文档。
   @override
   Future<int> readRssi(String deviceId) async {
-    return await methodChannel.invokeMethod<int>('readRssi', <String, dynamic>{
-          'deviceId': deviceId,
-        }) ??
-        0;
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
+    return _intFromPlatform(
+      await methodChannel.invokeMethod<Object?>('readRssi', <String, dynamic>{
+        'deviceId': deviceId,
+      }),
+      context: 'readRssi response',
+    );
   }
 
   /// 实现 [FlutterBluetoothPluginPlatform.rssiUpdates]。
@@ -438,11 +531,15 @@ class MethodChannelFlutterBluetoothPlugin
   /// 参数、默认值、平台差异和推荐值见平台接口文档。
   @override
   Future<int> requestMtu(String deviceId, int mtu) async {
-    return await methodChannel.invokeMethod<int>(
-          'requestMtu',
-          <String, dynamic>{'deviceId': deviceId, 'mtu': mtu},
-        ) ??
-        0;
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
+    BluetoothArgumentValidator.mtu(mtu);
+    return _intFromPlatform(
+      await methodChannel.invokeMethod<Object?>(
+        'requestMtu',
+        <String, dynamic>{'deviceId': deviceId, 'mtu': mtu},
+      ),
+      context: 'requestMtu response',
+    );
   }
 
   /// 实现 [FlutterBluetoothPluginPlatform.getMaximumWriteLength]。
@@ -453,14 +550,17 @@ class MethodChannelFlutterBluetoothPlugin
     String deviceId, {
     bool withoutResponse = true,
   }) async {
-    return await methodChannel.invokeMethod<int>(
-          'getMaximumWriteLength',
-          <String, dynamic>{
-            'deviceId': deviceId,
-            'withoutResponse': withoutResponse,
-          },
-        ) ??
-        0;
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
+    return _intFromPlatform(
+      await methodChannel.invokeMethod<Object?>(
+        'getMaximumWriteLength',
+        <String, dynamic>{
+          'deviceId': deviceId,
+          'withoutResponse': withoutResponse,
+        },
+      ),
+      context: 'getMaximumWriteLength response',
+    );
   }
 
   /// 实现 [FlutterBluetoothPluginPlatform.mtuUpdates]。
@@ -483,6 +583,10 @@ class MethodChannelFlutterBluetoothPlugin
     required BluetoothPhy rxPhy,
     int phyOptions = 0,
   }) async {
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
+    BluetoothArgumentValidator.preferredPhy(txPhy, 'txPhy');
+    BluetoothArgumentValidator.preferredPhy(rxPhy, 'rxPhy');
+    BluetoothArgumentValidator.phyOptions(phyOptions);
     await methodChannel.invokeMethod<void>('setPreferredPhy', <String, dynamic>{
       'deviceId': deviceId,
       'txPhy': txPhy.name,
@@ -496,11 +600,14 @@ class MethodChannelFlutterBluetoothPlugin
   /// 参数、默认值、平台差异和推荐值见平台接口文档。
   @override
   Future<BluetoothPhyEvent> readPhy(String deviceId) async {
-    final response = await methodChannel.invokeMapMethod<String, dynamic>(
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
+    final response = await methodChannel.invokeMethod<Object?>(
       'readPhy',
       <String, dynamic>{'deviceId': deviceId},
     );
-    return BluetoothPhyEvent.fromMap(response ?? <String, dynamic>{});
+    return BluetoothPhyEvent.fromMap(
+      _asStringMap(response, context: 'readPhy response'),
+    );
   }
 
   /// 实现 [FlutterBluetoothPluginPlatform.phyUpdates]。
@@ -521,11 +628,14 @@ class MethodChannelFlutterBluetoothPlugin
     String deviceId,
     BluetoothConnectionPriority priority,
   ) async {
-    return await methodChannel.invokeMethod<bool>(
-          'requestConnectionPriority',
-          <String, dynamic>{'deviceId': deviceId, 'priority': priority.name},
-        ) ??
-        false;
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
+    return _boolFromPlatform(
+      await methodChannel.invokeMethod<Object?>(
+        'requestConnectionPriority',
+        <String, dynamic>{'deviceId': deviceId, 'priority': priority.name},
+      ),
+      context: 'requestConnectionPriority response',
+    );
   }
 
   /// 实现 [FlutterBluetoothPluginPlatform.createBond]。
@@ -533,11 +643,14 @@ class MethodChannelFlutterBluetoothPlugin
   /// 参数、默认值、平台差异和推荐值见平台接口文档。
   @override
   Future<bool> createBond(String deviceId) async {
-    return await methodChannel.invokeMethod<bool>(
-          'createBond',
-          <String, dynamic>{'deviceId': deviceId},
-        ) ??
-        false;
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
+    return _boolFromPlatform(
+      await methodChannel.invokeMethod<Object?>(
+        'createBond',
+        <String, dynamic>{'deviceId': deviceId},
+      ),
+      context: 'createBond response',
+    );
   }
 
   /// 实现 [FlutterBluetoothPluginPlatform.removeBond]。
@@ -545,30 +658,35 @@ class MethodChannelFlutterBluetoothPlugin
   /// 参数、默认值、平台差异和推荐值见平台接口文档。
   @override
   Future<bool> removeBond(String deviceId) async {
-    return await methodChannel.invokeMethod<bool>(
-          'removeBond',
-          <String, dynamic>{'deviceId': deviceId},
-        ) ??
-        false;
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
+    return _boolFromPlatform(
+      await methodChannel.invokeMethod<Object?>(
+        'removeBond',
+        <String, dynamic>{'deviceId': deviceId},
+      ),
+      context: 'removeBond response',
+    );
   }
 
-  /// 实现 [FlutterBluetoothPluginPlatform.bondState]。
+  /// 实现 [FlutterBluetoothPluginPlatform.bondStateChanges]。
   ///
   /// 参数、默认值、平台差异和推荐值见平台接口文档。
   @override
-  Stream<BluetoothBondStateEvent> get bondState {
+  Stream<BluetoothBondStateEvent> get bondStateChanges {
     return _eventStream
         .where((event) => event['type'] == 'bondState')
         .map(BluetoothBondStateEvent.fromMap);
   }
 
-  /// 实现 [FlutterBluetoothPluginPlatform.isPeripheralSupported]。
+  /// 实现 [FlutterBluetoothPluginPlatform.isPeripheralModeSupported]。
   ///
   /// 参数、默认值、平台差异和推荐值见平台接口文档。
   @override
-  Future<bool> isPeripheralSupported() async {
-    return await methodChannel.invokeMethod<bool>('isPeripheralSupported') ??
-        false;
+  Future<bool> isPeripheralModeSupported() async {
+    return _boolFromPlatform(
+      await methodChannel.invokeMethod<Object?>('isPeripheralSupported'),
+      context: 'isPeripheralSupported response',
+    );
   }
 
   /// 实现 [FlutterBluetoothPluginPlatform.startAdvertising]。
@@ -582,6 +700,17 @@ class MethodChannelFlutterBluetoothPlugin
     BluetoothAdvertisingSettings settings =
         const BluetoothAdvertisingSettings(),
   }) async {
+    BluetoothArgumentValidator.advertisementData(
+      advertisementData,
+      'advertisementData',
+    );
+    if (scanResponse != null) {
+      BluetoothArgumentValidator.advertisementData(
+        scanResponse,
+        'scanResponse',
+      );
+    }
+    BluetoothArgumentValidator.advertisingSettings(settings);
     await methodChannel
         .invokeMethod<void>('startAdvertising', <String, dynamic>{
       'advertisementData': advertisementData.toMap(),
@@ -598,11 +727,11 @@ class MethodChannelFlutterBluetoothPlugin
     await methodChannel.invokeMethod<void>('stopAdvertising');
   }
 
-  /// 实现 [FlutterBluetoothPluginPlatform.advertisingState]。
+  /// 实现 [FlutterBluetoothPluginPlatform.advertisingStateChanges]。
   ///
   /// 参数、默认值、平台差异和推荐值见平台接口文档。
   @override
-  Stream<BluetoothAdvertisingStateEvent> get advertisingState {
+  Stream<BluetoothAdvertisingStateEvent> get advertisingStateChanges {
     return _eventStream
         .where((event) => event['type'] == 'advertisingState')
         .map(BluetoothAdvertisingStateEvent.fromMap);
@@ -615,6 +744,7 @@ class MethodChannelFlutterBluetoothPlugin
   Future<void> setGattServerServices(
     List<BluetoothGattService> services,
   ) async {
+    BluetoothArgumentValidator.gattServices(services);
     await methodChannel.invokeMethod<void>(
       'setGattServerServices',
       <String, dynamic>{
@@ -640,11 +770,16 @@ class MethodChannelFlutterBluetoothPlugin
     required String characteristicUuid,
     required Uint8List value,
   }) async {
+    BluetoothArgumentValidator.nonEmpty(serviceUuid, 'serviceUuid');
+    BluetoothArgumentValidator.nonEmpty(
+      characteristicUuid,
+      'characteristicUuid',
+    );
     await methodChannel
         .invokeMethod<void>('updateLocalCharacteristicValue', <String, dynamic>{
       'serviceUuid': serviceUuid,
       'characteristicUuid': characteristicUuid,
-      'value': value,
+      'value': Uint8List.fromList(value),
     });
   }
 
@@ -659,27 +794,35 @@ class MethodChannelFlutterBluetoothPlugin
     required Uint8List value,
     bool confirm = false,
   }) async {
-    return await methodChannel.invokeMethod<bool>(
-          'notifyGattServerCharacteristic',
-          <String, dynamic>{
-            'deviceId': deviceId,
-            'serviceUuid': serviceUuid,
-            'characteristicUuid': characteristicUuid,
-            'value': value,
-            'confirm': confirm,
-          },
-        ) ??
-        false;
+    BluetoothArgumentValidator.optionalNonEmpty(deviceId, 'deviceId');
+    BluetoothArgumentValidator.nonEmpty(serviceUuid, 'serviceUuid');
+    BluetoothArgumentValidator.nonEmpty(
+      characteristicUuid,
+      'characteristicUuid',
+    );
+    return _boolFromPlatform(
+      await methodChannel.invokeMethod<Object?>(
+        'notifyGattServerCharacteristic',
+        <String, dynamic>{
+          'deviceId': deviceId,
+          'serviceUuid': serviceUuid,
+          'characteristicUuid': characteristicUuid,
+          'value': Uint8List.fromList(value),
+          'confirm': confirm,
+        },
+      ),
+      context: 'notifyGattServerCharacteristic response',
+    );
   }
 
-  /// 实现 [FlutterBluetoothPluginPlatform.gattServerRequests]。
+  /// 实现 [FlutterBluetoothPluginPlatform.gattServerEvents]。
   ///
   /// 参数、默认值、平台差异和推荐值见平台接口文档。
   @override
-  Stream<BluetoothGattServerRequest> get gattServerRequests {
+  Stream<BluetoothGattServerEvent> get gattServerEvents {
     return _eventStream
         .where((event) => event['type'] == 'gattServerRequest')
-        .map(BluetoothGattServerRequest.fromMap);
+        .map(BluetoothGattServerEvent.fromMap);
   }
 
   /// 实现 [FlutterBluetoothPluginPlatform.connectClassic]。
@@ -692,6 +835,9 @@ class MethodChannelFlutterBluetoothPlugin
     bool secure = true,
     Duration? timeout,
   }) async {
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
+    BluetoothArgumentValidator.nonEmpty(serviceUuid, 'serviceUuid');
+    BluetoothArgumentValidator.positiveTimeout(timeout, 'timeout');
     await methodChannel.invokeMethod<void>('connectClassic', <String, dynamic>{
       'deviceId': deviceId,
       'serviceUuid': serviceUuid,
@@ -709,6 +855,8 @@ class MethodChannelFlutterBluetoothPlugin
     String serviceName = 'FlutterBluetoothPlugin',
     bool secure = true,
   }) async {
+    BluetoothArgumentValidator.nonEmpty(serviceUuid, 'serviceUuid');
+    BluetoothArgumentValidator.nonEmpty(serviceName, 'serviceName');
     await methodChannel.invokeMethod<void>(
       'startClassicServer',
       <String, dynamic>{
@@ -732,6 +880,7 @@ class MethodChannelFlutterBluetoothPlugin
   /// 参数、默认值、平台差异和推荐值见平台接口文档。
   @override
   Future<void> disconnectClassic(String deviceId) async {
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
     await methodChannel.invokeMethod<void>(
       'disconnectClassic',
       <String, dynamic>{'deviceId': deviceId},
@@ -743,69 +892,203 @@ class MethodChannelFlutterBluetoothPlugin
   /// 参数、默认值、平台差异和推荐值见平台接口文档。
   @override
   Future<void> writeClassic(String deviceId, Uint8List value) async {
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
     await methodChannel.invokeMethod<void>('writeClassic', <String, dynamic>{
       'deviceId': deviceId,
-      'value': value,
+      'value': Uint8List.fromList(value),
     });
   }
 
-  /// 实现 [FlutterBluetoothPluginPlatform.classicConnectionState]。
+  /// 实现 [FlutterBluetoothPluginPlatform.classicConnectionStateChanges]。
   ///
   /// 参数、默认值、平台差异和推荐值见平台接口文档。
   @override
-  Stream<BluetoothClassicConnectionEvent> get classicConnectionState {
+  Stream<BluetoothClassicConnectionEvent> get classicConnectionStateChanges {
     return _eventStream
         .where((event) => event['type'] == 'classicConnection')
         .map(BluetoothClassicConnectionEvent.fromMap);
   }
 
-  /// 实现 [FlutterBluetoothPluginPlatform.classicData]。
+  /// 实现 [FlutterBluetoothPluginPlatform.classicDataEvents]。
   ///
   /// 参数、默认值、平台差异和推荐值见平台接口文档。
   @override
-  Stream<BluetoothClassicDataEvent> get classicData {
+  Stream<BluetoothClassicDataEvent> get classicDataEvents {
     return _eventStream
         .where((event) => event['type'] == 'classicData')
         .map(BluetoothClassicDataEvent.fromMap);
   }
 
   Map<String, BluetoothPermissionStatus> _permissionMapFromPlatform(
-    Map<String, dynamic>? response,
+    Object? response,
   ) {
-    return (response ?? const <String, dynamic>{}).map(
-      (key, value) =>
-          MapEntry(key, bluetoothPermissionStatusFromString(value?.toString())),
+    final permissions = _asStringMap(response, context: 'permissions response');
+    return permissions.map(
+      (key, value) => MapEntry(
+        key,
+        bluetoothPermissionStatusFromString(
+          _requiredStringFromPlatform(
+            value,
+            context: 'permissions response.$key',
+          ),
+        ),
+      ),
     );
   }
 
-  List<BluetoothDevice> _deviceListFromPlatform(List<dynamic>? response) {
-    return (response ?? const <dynamic>[])
+  List<BluetoothDevice> _deviceListFromPlatform(Object? response) {
+    return _listFromPlatform(response, context: 'device list response')
         .map((item) => BluetoothDevice.fromMap(_asStringMap(item)))
         .toList(growable: false);
   }
 
-  Uint8List _byteListFromPlatform(Object? response) {
-    if (response == null) {
-      return Uint8List(0);
-    }
-    if (response is Uint8List) {
-      return response;
-    }
-    if (response is ByteData) {
-      return response.buffer.asUint8List(
-        response.offsetInBytes,
-        response.lengthInBytes,
+  List<dynamic> _listFromPlatform(
+    Object? value, {
+    required String context,
+  }) {
+    if (value is! List) {
+      throw FormatException(
+        'Expected $context to be a list, received ${value.runtimeType}.',
+        value,
       );
     }
-    if (response is List<int>) {
-      return Uint8List.fromList(response);
+    return List<dynamic>.from(value);
+  }
+
+  String? _nullableStringFromPlatform(
+    Object? value, {
+    required String context,
+  }) {
+    if (value == null) {
+      return null;
     }
-    return Uint8List.fromList(
-      (response as List<dynamic>).map((item) => (item as num).toInt()).toList(),
+    if (value is String) {
+      return value;
+    }
+    throw FormatException(
+      'Expected $context to be a string, received ${value.runtimeType}.',
+      value,
     );
   }
 
-  Map<String, dynamic> _asStringMap(Object? value) {
-    return Map<String, dynamic>.from(value as Map<dynamic, dynamic>);
+  String _requiredStringFromPlatform(
+    Object? value, {
+    required String context,
+  }) {
+    final result = _nullableStringFromPlatform(value, context: context);
+    if (result == null || result.trim().isEmpty) {
+      throw FormatException(
+          'Expected $context to be a non-empty string.', value);
+    }
+    return result;
+  }
+
+  bool _boolFromPlatform(Object? value, {required String context}) {
+    if (value is bool) {
+      return value;
+    }
+    throw FormatException(
+      'Expected $context to be a bool, received ${value.runtimeType}.',
+      value,
+    );
+  }
+
+  int _intFromPlatform(Object? value, {required String context}) {
+    if (value is int) {
+      return value;
+    }
+    throw FormatException(
+      'Expected $context to be an int, received ${value.runtimeType}.',
+      value,
+    );
+  }
+
+  Uint8List _byteListFromPlatform(Object? response) {
+    if (response == null) {
+      throw const FormatException(
+        'Expected a byte payload, received null. Empty values must be sent as Uint8List(0).',
+      );
+    }
+    if (response is Uint8ClampedList) {
+      return Uint8List.fromList(response);
+    }
+    if (response is Uint8List) {
+      return Uint8List.fromList(response);
+    }
+    if (response is ByteData) {
+      return Uint8List.fromList(
+        response.buffer.asUint8List(
+          response.offsetInBytes,
+          response.lengthInBytes,
+        ),
+      );
+    }
+    if (response is ByteBuffer) {
+      return Uint8List.fromList(response.asUint8List());
+    }
+    if (response is Int8List) {
+      return Uint8List.fromList(
+        Uint8List.view(
+          response.buffer,
+          response.offsetInBytes,
+          response.lengthInBytes,
+        ),
+      );
+    }
+    throw FormatException(
+      'Expected a typed byte payload, received ${response.runtimeType}.',
+      response,
+    );
+  }
+
+  Map<String, dynamic> _asStringMap(
+    Object? value, {
+    String context = 'platform response',
+  }) {
+    if (value is! Map) {
+      throw FormatException(
+        'Expected $context to be a map, received ${value.runtimeType}.',
+        value,
+      );
+    }
+    final result = <String, dynamic>{};
+    for (final entry in value.entries) {
+      final key = entry.key;
+      if (key is! String) {
+        throw FormatException(
+          '$context contains a non-string key of type ${key.runtimeType}.',
+          value,
+        );
+      }
+      result[key] = entry.value;
+    }
+    return result;
+  }
+
+  void _validateGattCharacteristicPath({
+    required String deviceId,
+    required String serviceUuid,
+    required String characteristicUuid,
+  }) {
+    BluetoothArgumentValidator.nonEmpty(deviceId, 'deviceId');
+    BluetoothArgumentValidator.nonEmpty(serviceUuid, 'serviceUuid');
+    BluetoothArgumentValidator.nonEmpty(
+      characteristicUuid,
+      'characteristicUuid',
+    );
+  }
+
+  void _validateGattDescriptorPath({
+    required String deviceId,
+    required String serviceUuid,
+    required String characteristicUuid,
+    required String descriptorUuid,
+  }) {
+    _validateGattCharacteristicPath(
+      deviceId: deviceId,
+      serviceUuid: serviceUuid,
+      characteristicUuid: characteristicUuid,
+    );
+    BluetoothArgumentValidator.nonEmpty(descriptorUuid, 'descriptorUuid');
   }
 }

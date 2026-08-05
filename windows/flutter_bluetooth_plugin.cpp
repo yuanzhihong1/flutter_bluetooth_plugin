@@ -61,6 +61,7 @@ using flutter::EncodableMap;
 using flutter::EncodableValue;
 using winrt::Windows::Devices::Bluetooth::BluetoothAdapter;
 using winrt::Windows::Devices::Bluetooth::BluetoothConnectionStatus;
+using winrt::Windows::Devices::Bluetooth::BluetoothError;
 using winrt::Windows::Devices::Bluetooth::BluetoothLEDevice;
 using winrt::Windows::Devices::Bluetooth::Advertisement::
     BluetoothLEAdvertisementDataSection;
@@ -225,40 +226,14 @@ std::vector<std::string> GetStringListArg(const EncodableMap* args,
 std::vector<uint8_t> GetByteListArg(const EncodableMap* args, const char* key) {
   const EncodableValue* value = FindArg(args, key);
   if (!value || std::holds_alternative<std::monostate>(*value)) {
-    return {};
+    throw std::invalid_argument(std::string("Missing required byte payload: ") +
+                                key);
   }
   if (const auto* bytes = std::get_if<std::vector<uint8_t>>(value)) {
     return *bytes;
   }
-  if (const auto* int32_values = std::get_if<std::vector<int32_t>>(value)) {
-    std::vector<uint8_t> result;
-    result.reserve(int32_values->size());
-    for (int32_t item : *int32_values) {
-      result.push_back(static_cast<uint8_t>(item));
-    }
-    return result;
-  }
-  if (const auto* int64_values = std::get_if<std::vector<int64_t>>(value)) {
-    std::vector<uint8_t> result;
-    result.reserve(int64_values->size());
-    for (int64_t item : *int64_values) {
-      result.push_back(static_cast<uint8_t>(item));
-    }
-    return result;
-  }
-  if (const auto* list = std::get_if<EncodableList>(value)) {
-    std::vector<uint8_t> result;
-    result.reserve(list->size());
-    for (const auto& item : *list) {
-      if (const auto* int32_value = std::get_if<int32_t>(&item)) {
-        result.push_back(static_cast<uint8_t>(*int32_value));
-      } else if (const auto* int64_value = std::get_if<int64_t>(&item)) {
-        result.push_back(static_cast<uint8_t>(*int64_value));
-      }
-    }
-    return result;
-  }
-  return {};
+  throw std::invalid_argument(std::string("Byte payload '") + key +
+                              "' must be a Uint8List.");
 }
 
 std::string ToLower(std::string value) {
@@ -908,6 +883,9 @@ class FlutterBluetoothPlugin::Impl
   void StartScan(const EncodableMap* args,
                  flutter::MethodResult<EncodableValue>* result) {
     const std::string scan_mode = GetStringArg(args, "scanMode").value_or("ble");
+    if (scan_mode != "ble" && scan_mode != "classic" && scan_mode != "dual") {
+      throw std::invalid_argument("Invalid scanMode: " + scan_mode);
+    }
     if (scan_mode == "classic") {
       result->Error(kUnsupportedCode,
                     "Windows implementation currently supports BLE scanning only.");
@@ -929,9 +907,11 @@ class FlutterBluetoothPlugin::Impl
     BluetoothLEAdvertisementWatcher watcher;
     watcher.ScanningMode(BluetoothLEScanningMode::Active);
     for (const auto& uuid_string : GetStringListArg(args, "serviceUuids")) {
-      if (auto uuid = ParseGuid(uuid_string)) {
-        watcher.AdvertisementFilter().Advertisement().ServiceUuids().Append(*uuid);
+      const auto uuid = ParseGuid(uuid_string);
+      if (!uuid) {
+        throw std::invalid_argument("Invalid service UUID: " + uuid_string);
       }
+      watcher.AdvertisementFilter().Advertisement().ServiceUuids().Append(*uuid);
     }
 
     received_token_ = watcher.Received(
@@ -943,10 +923,15 @@ class FlutterBluetoothPlugin::Impl
         });
     stopped_token_ = watcher.Stopped(
         [weak_self = weak_from_this()](const BluetoothLEAdvertisementWatcher&,
-                                       const BluetoothLEAdvertisementWatcherStoppedEventArgs&) {
+                                       const BluetoothLEAdvertisementWatcherStoppedEventArgs& args) {
           if (auto self = weak_self.lock()) {
-            self->PostWorkerTask([weak_self]() {
+            const BluetoothError error = args.Error();
+            self->PostWorkerTask([weak_self, error]() {
               if (auto self = weak_self.lock()) {
+                if (error != BluetoothError::Success) {
+                  self->SendScanError(static_cast<int32_t>(error),
+                                      "Windows BLE advertisement watcher stopped.");
+                }
                 self->SendAdapterStateEvent();
               }
             });
@@ -1235,7 +1220,18 @@ class FlutterBluetoothPlugin::Impl
         connection_tokens_.erase(token);
       }
       devices_.erase(key);
+      for (auto alias = device_aliases_.begin(); alias != device_aliases_.end();) {
+        if (alias->second == key) {
+          alias = device_aliases_.erase(alias);
+        } else {
+          ++alias;
+        }
+      }
+    }
+    {
+      std::lock_guard<std::mutex> lock(scan_mutex_);
       last_rssi_.erase(key);
+      seen_scan_devices_.erase(key);
     }
     SendConnectionStateEvent(key, "disconnected", std::nullopt);
   }
@@ -1297,6 +1293,9 @@ class FlutterBluetoothPlugin::Impl
     const std::vector<uint8_t> value = GetByteListArg(args, "value");
     const std::string write_type =
         GetStringArg(args, "writeType").value_or("withResponse");
+    if (write_type != "withResponse" && write_type != "withoutResponse") {
+      throw std::invalid_argument("Invalid writeType: " + write_type);
+    }
     GattCharacteristic characteristic =
         ResolveCharacteristic(device_id, service_uuid, characteristic_uuid);
 
@@ -1334,12 +1333,22 @@ class FlutterBluetoothPlugin::Impl
     }
 
     if (!enable) {
-      characteristic.WriteClientCharacteristicConfigurationDescriptorAsync(
-          GattClientCharacteristicConfigurationDescriptorValue::None).get();
+      const GattCommunicationStatus status =
+          characteristic.WriteClientCharacteristicConfigurationDescriptorAsync(
+              GattClientCharacteristicConfigurationDescriptorValue::None)
+              .get();
+      if (status != GattCommunicationStatus::Success) {
+        throw std::runtime_error(GattStatusMessage(status));
+      }
       return;
     }
 
     const auto properties = characteristic.CharacteristicProperties();
+    if (!HasProperty(properties, GattCharacteristicProperties::Notify) &&
+        !HasProperty(properties, GattCharacteristicProperties::Indicate)) {
+      throw std::invalid_argument(
+          "Characteristic does not support notifications or indications.");
+    }
     GattClientCharacteristicConfigurationDescriptorValue descriptor_value =
         HasProperty(properties, GattCharacteristicProperties::Notify)
             ? GattClientCharacteristicConfigurationDescriptorValue::Notify
@@ -1648,6 +1657,14 @@ class FlutterBluetoothPlugin::Impl
     EncodableMap event;
     Put(event, "type", StringValue("adapterState"));
     Put(event, "state", StringValue(CurrentAdapterStateString()));
+    SendEvent(std::move(event));
+  }
+
+  void SendScanError(int32_t code, const std::string& message) {
+    EncodableMap event;
+    Put(event, "type", StringValue("scanError"));
+    Put(event, "code", EncodableValue(code));
+    Put(event, "message", StringValue(message));
     SendEvent(std::move(event));
   }
 
