@@ -1,3 +1,29 @@
+## 4.0.0 - 2026-11-03
+
+* Fixed Android 12+ BLE scan results being filtered on devices such as MIUI when location access is denied by declaring `BLUETOOTH_SCAN` with `neverForLocation`.
+* Added unified `BluetoothScanEvent`/`scanEvents` plus `BluetoothScanStateEvent`/`scanStateChanges` so apps can react to scan results, failures, start/stop lifecycle events, and stop reasons in order.
+* Hardened Android GATT operations to require a fully connected `BluetoothGatt`, serialize write-without-response operations, and report scan stop reasons.
+* Hardened iOS and macOS GATT operations with connected-state guards, canonical peripheral UUID operation keys, characteristic property validation, read value events, asynchronous local service registration, and advertising start timeouts.
+* Hardened Web Bluetooth scanning with chooser reentrancy protection, local stop/timeout lifecycle events, stale chooser result suppression, and Bluetooth UUID alias normalization.
+* Audited the Android, iOS, macOS, and Web channel implementations against the locally installed Android SDK, CoreBluetooth headers, Flutter Web APIs, and Web Bluetooth interfaces.
+* Fixed malformed Bluetooth UUIDs reaching CoreBluetooth and raising an uncatchable Objective-C exception; all Apple UUID comparisons and `CBUUID` construction now use a validated canonical form.
+* Fixed Web Bluetooth `startScan()` awaiting an availability query before `requestDevice()`, which could consume transient user activation; multiple service UUIDs are now OR filters instead of one AND filter.
+* Fixed Web Bluetooth `timeout` handling: the browser chooser cannot be cancelled by the page, so the local chooser session now stays alive until the user selects or cancels instead of discarding a valid selection after the timer fires.
+* Fixed the example's Android advertiser payload exceeding the 31-byte legacy advertising limit by moving the display name to a compact scan response.
+* Fixed Android local GATT server notify/indicate characteristics by automatically adding the required CCCD descriptor when callers do not provide one, allowing Web and native centrals to subscribe.
+* Fixed Apple local User Description descriptors by bridging their byte payload to `NSString`; passing `Data` made `CBMutableDescriptor` terminate the app with an Objective-C assertion.
+* Fixed Apple adapter state/info queries returning `unknown` before `CBCentralManager` finished its asynchronous initial state callback; queries now wait for the resolved state.
+* Canonicalized Apple service, characteristic, and descriptor UUIDs in scan/service/event payloads to lowercase, matching Android and Web consumers.
+* Added a manual Web-to-iOS peripheral interoperability probe covering discovery, notification, characteristic read/write, and cross-platform write validation.
+* Documented that `CBPeripheralManager` cannot report central connection or descriptor-level read/write events before/without the corresponding CoreBluetooth callbacks.
+* Implemented local GATT `includedServices` wiring on Android and Apple platforms, and discover included services recursively on iOS/macOS clients.
+* Made Android adapter information resilient to the signature-level local MAC address restriction, aligned connected-device lookup with `BluetoothManager`, and fully clean up scanning, GATT, advertising, server, and Classic resources when Bluetooth turns off.
+* Completed the native permission flow: Android now tracks prior permission requests to report `notDetermined`/`denied`/`permanentlyDenied`, while iOS/macOS trigger CoreBluetooth authorization and wait for the resolved `CBManager.authorization` state.
+* **Breaking:** Local GATT server identifiers now require valid 4-, 8-, or 128-bit Bluetooth UUIDs, and local GATT attribute values are limited to the ATT maximum of 512 bytes. Equivalent UUID aliases are treated as duplicates.
+* **Breaking:** Raised the stated minimum Flutter version to `3.22.0`, matching the Dart `3.4.0` minimum required by the implementation.
+* Updated the example app to drive scanning UI from `scanEvents`.
+* Aligned the English and Chinese guides with the current API, including scan lifecycle events, the GATT server event enum, MTU bounds, and typed byte payload rules.
+
 ## 3.0.0
 
 * **Breaking:** Replaced ambiguous stream and capability names with `adapterStateChanges`, `connectionStateChanges`, `setCharacteristicNotificationsEnabled`, `characteristicValueEvents`, `descriptorValueEvents`, `bondStateChanges`, `isPeripheralModeSupported`, `advertisingStateChanges`, `gattServerEvents`, `classicConnectionStateChanges`, and `classicDataEvents`.

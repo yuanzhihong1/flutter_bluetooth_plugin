@@ -4,7 +4,7 @@
 #
 Pod::Spec.new do |s|
   s.name             = 'flutter_bluetooth_plugin'
-  s.version          = '0.0.1'
+  s.version          = '4.0.0'
   s.summary          = 'CoreBluetooth-powered iOS Bluetooth APIs for Flutter.'
   s.description      = <<-DESC
 Flutter Bluetooth plugin backed by CoreBluetooth on iOS, covering BLE central,

@@ -214,6 +214,25 @@ class MethodChannelFlutterBluetoothPlugin
         .map(BluetoothScanResult.fromMap);
   }
 
+  /// 实现 [FlutterBluetoothPluginPlatform.scanEvents]。
+  @override
+  Stream<BluetoothScanEvent> get scanEvents {
+    return _eventStream
+        .where((event) =>
+            event['type'] == 'scanState' ||
+            event['type'] == 'scanResult' ||
+            event['type'] == 'scanError')
+        .map(BluetoothScanEvent.fromMap);
+  }
+
+  /// 实现 [FlutterBluetoothPluginPlatform.scanStateChanges]。
+  @override
+  Stream<BluetoothScanStateEvent> get scanStateChanges {
+    return _eventStream
+        .where((event) => event['type'] == 'scanState')
+        .map(BluetoothScanStateEvent.fromMap);
+  }
+
   /// 实现 [FlutterBluetoothPluginPlatform.scanErrors]。
   @override
   Stream<BluetoothScanError> get scanErrors {
@@ -394,6 +413,7 @@ class MethodChannelFlutterBluetoothPlugin
       serviceUuid: serviceUuid,
       characteristicUuid: characteristicUuid,
     );
+    BluetoothArgumentValidator.gattAttributeValue(value, 'value');
     await methodChannel
         .invokeMethod<void>('writeCharacteristic', <String, dynamic>{
       'deviceId': deviceId,
@@ -483,6 +503,7 @@ class MethodChannelFlutterBluetoothPlugin
       characteristicUuid: characteristicUuid,
       descriptorUuid: descriptorUuid,
     );
+    BluetoothArgumentValidator.gattAttributeValue(value, 'value');
     await methodChannel.invokeMethod<void>('writeDescriptor', <String, dynamic>{
       'deviceId': deviceId,
       'serviceUuid': serviceUuid,
@@ -775,6 +796,7 @@ class MethodChannelFlutterBluetoothPlugin
       characteristicUuid,
       'characteristicUuid',
     );
+    BluetoothArgumentValidator.gattAttributeValue(value, 'value');
     await methodChannel
         .invokeMethod<void>('updateLocalCharacteristicValue', <String, dynamic>{
       'serviceUuid': serviceUuid,
@@ -800,6 +822,7 @@ class MethodChannelFlutterBluetoothPlugin
       characteristicUuid,
       'characteristicUuid',
     );
+    BluetoothArgumentValidator.gattAttributeValue(value, 'value');
     return _boolFromPlatform(
       await methodChannel.invokeMethod<Object?>(
         'notifyGattServerCharacteristic',

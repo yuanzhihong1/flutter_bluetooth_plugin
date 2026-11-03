@@ -85,6 +85,10 @@ internal class FlutterBluetoothPluginTest {
             UUID.fromString("12345678-1234-5678-9abc-def012345678"),
             normalizeBluetoothUuid(" 12345678-1234-5678-9ABC-DEF012345678 "),
         )
+        assertEquals(
+            UUID.fromString("12345678-1234-5678-9abc-def012345678"),
+            normalizeBluetoothUuid("12345678123456789abcdef012345678"),
+        )
     }
 
     @Test
@@ -95,6 +99,15 @@ internal class FlutterBluetoothPluginTest {
         assertFailsWith<IllegalArgumentException> {
             normalizeBluetoothUuid("1-1-1-1-1")
         }
+    }
+
+    @Test
+    fun resolveRuntimePermissionStatus_distinguishesFirstUseAndPermanentDenial() {
+        assertEquals("granted", resolveRuntimePermissionStatus(true, false, null))
+        assertEquals("notDetermined", resolveRuntimePermissionStatus(false, false, null))
+        assertEquals("denied", resolveRuntimePermissionStatus(false, true, true))
+        assertEquals("denied", resolveRuntimePermissionStatus(false, true, null))
+        assertEquals("permanentlyDenied", resolveRuntimePermissionStatus(false, true, false))
     }
 
     @Test

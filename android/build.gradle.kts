@@ -1,5 +1,5 @@
 group = "com.yuanzhihong.flutter_bluetooth_plugin"
-version = "1.0-SNAPSHOT"
+version = "4.0.0"
 
 buildscript {
     val kotlinVersion = "2.3.20"

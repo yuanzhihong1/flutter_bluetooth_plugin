@@ -3,6 +3,20 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('Android plugin manifest scans without deriving physical location', () {
+    final manifest = File(
+      'android/src/main/AndroidManifest.xml',
+    ).readAsStringSync();
+
+    expect(
+      manifest,
+      contains(
+        'android:name="android.permission.BLUETOOTH_SCAN"\n'
+        '    android:usesPermissionFlags="neverForLocation"',
+      ),
+    );
+  });
+
   test('native implementations dispatch every MethodChannel API', () {
     final methods = _methodChannelApiNames();
     expect(methods, isNotEmpty);
@@ -30,6 +44,11 @@ void main() {
       dispatchPattern: RegExp(r'^\s*"([^"]+)"\s*->', multiLine: true),
       notImplementedPattern: RegExp(r'\bresult\.notImplemented\(\)'),
     );
+    final androidSource = File(
+      'android/src/main/kotlin/com/yuanzhihong/flutter_bluetooth_plugin/FlutterBluetoothPlugin.kt',
+    ).readAsStringSync();
+    expect(androidSource, contains('device.safeType()'));
+    expect(androidSource, contains('device.safeIsBonded()'));
     _expectDispatchCoverage(
       methods: methods,
       path: 'linux/flutter_bluetooth_plugin.cc',
@@ -116,6 +135,9 @@ void main() {
 
     for (final eventType in <String>[
       'adapterState',
+      'scanState',
+      'scanResult',
+      'scanError',
       'connectionState',
       'characteristicValue',
       'descriptorValue',
@@ -131,7 +153,13 @@ void main() {
       );
     }
 
+    expect(
+      methodChannelSource,
+      contains('Stream<BluetoothScanEvent> get scanEvents'),
+    );
+    expect(methodChannelSource, contains('BluetoothScanEvent.fromMap'));
     expect(modelSource, contains("'type': deviceType.name"));
+    expect(modelSource, contains('sealed class BluetoothScanEvent'));
   });
 
   test('Apple implementations guard asynchronous CoreBluetooth operations', () {
@@ -142,8 +170,58 @@ void main() {
       final source = File(path).readAsStringSync();
 
       expect(source, contains('private func withPoweredOnPeripheral('));
+      expect(source, contains('private func withResolvedCentralManager('));
+      expect(source, contains('manager.state == .unknown'));
+      expect(source, contains('pendingCentralStateActions.append'));
       expect(source, contains('pendingPeripheralStateActions.append'));
       expect(source, contains('runPendingPeripheralStateActions()'));
+      expect(source, contains('private func connectedPeripheral('));
+      expect(source, contains('peripheral.canSendWriteWithoutResponse'));
+      expect(source, contains('private func sendScanState('));
+      expect(source, contains('permissionTimeout'));
+      expect(source, contains('flushPermissionResults(force: true)'));
+      expect(source, contains('pendingGattServiceResult'));
+      expect(source, contains('private func canonicalBluetoothUuid('));
+      expect(source, contains('private func bluetoothUuid('));
+      expect(
+          source, contains('wireIncludedServices(services, nativeServices)'));
+      expect(source,
+          contains('didDiscoverIncludedServicesFor service: CBService'));
+      expect(
+        source,
+        contains(
+            'CBMutableDescriptor asserts when User Description is not NSString'),
+        reason:
+            'Apple local User Description descriptors must be initialized with '
+            'an NSString instead of Data.',
+      );
+      expect(source, contains('value = text as NSString'));
+      expect(
+        source,
+        contains('"uuid": normalizedUuid(service.uuid.uuidString)'),
+        reason: 'Apple service maps must return canonical lowercase UUIDs so '
+            'cross-platform comparisons match Android and Web.',
+      );
+      expect(source,
+          contains('"uuid": normalizedUuid(descriptor.uuid.uuidString)'));
+      expect(
+        source,
+        contains('normalizedUuid(request.characteristic.uuid.uuidString)'),
+      );
+      expect(
+        source,
+        isNot(contains('CBMutableDescriptor(type: uuid, value: Data(bytes))')),
+        reason:
+            'Descriptor values must be converted to the type required by their '
+            'standard Bluetooth UUID before constructing CBMutableDescriptor.',
+      );
+      expect(source, contains('if let uuid = value as? CBUUID'));
+      expect(source, isNot(contains('CBUUID(string: rhs)')));
+      expect(source, isNot(contains('CBUUID(string: map[')));
+      expect(
+          source,
+          contains(
+              'peripheralManager(_ peripheral: CBPeripheralManager, didAdd service: CBService'));
 
       final connect = _swiftFunctionBlock(source, 'connect');
       expect(connect, isNotNull, reason: '$path is missing connect');
@@ -189,6 +267,102 @@ void main() {
         reason: '$path must keep the initial value in the plugin-side cache',
       );
     }
+  });
+
+  test('Web implementation exposes scan lifecycle and normalizes UUID aliases',
+      () {
+    final source =
+        File('lib/flutter_bluetooth_plugin_web.dart').readAsStringSync();
+
+    expect(source, contains('StreamController<BluetoothScanStateEvent>'));
+    expect(source, contains('StreamController<BluetoothScanEvent>'));
+    expect(source, contains('Stream<BluetoothScanEvent> get scanEvents'));
+    expect(source,
+        contains('Stream<BluetoothScanStateEvent> get scanStateChanges'));
+    expect(source, contains('bool _chooserInFlight = false;'));
+    expect(source, contains('A Web Bluetooth device chooser is already open.'));
+    expect(
+        source,
+        contains(
+            '_finishScan(_scanSessionId, reason: BluetoothScanStopReason.cancelled)'));
+    expect(
+        source, contains('final cancelled = _isChooserCancellation(message)'));
+    expect(source, contains('String _normalizeBluetoothUuid(String uuid)'));
+    expect(source, contains("compact.padLeft(8, '0')"));
+    expect(source, contains('-0000-1000-8000-00805f9b34fb'));
+    expect(source, contains('_normalizeBluetoothUuid(serviceUuid)'));
+    expect(source, contains('_normalizeBluetoothUuid(characteristicUuid)'));
+    expect(source, contains('_normalizeBluetoothUuid(descriptorUuid)'));
+
+    final startScan = source.indexOf('Future<void> startScan(');
+    final requestDevice = source.indexOf('.requestDevice(', startScan);
+    final availabilityCheck =
+        source.indexOf('await getAdapterState()', startScan);
+    expect(startScan, isNonNegative);
+    expect(requestDevice, greaterThan(startScan));
+    expect(
+      availabilityCheck == -1 || availabilityCheck > requestDevice,
+      isTrue,
+      reason:
+          'startScan must enter requestDevice before awaiting availability so '
+          'the browser keeps transient user activation.',
+    );
+    expect(
+      source,
+      contains('filters: serviceUuids\n          .map('),
+      reason: 'Each service UUID must be a separate OR filter.',
+    );
+    expect(
+      source,
+      contains('reason: BluetoothScanStopReason.adapterOff'),
+      reason: 'Availability loss must terminate the local chooser session.',
+    );
+    expect(
+      source,
+      isNot(contains('_scanTimeoutTimer')),
+      reason: 'Web must not end the local chooser session on a timer because '
+          'requestDevice() cannot be cancelled and its eventual selection '
+          'would be discarded.',
+    );
+    expect(source, contains("'timeoutIgnored': timeout != null"));
+  });
+
+  test('Android connected-device lookup follows BluetoothManager semantics',
+      () {
+    final source = File(
+      'android/src/main/kotlin/com/yuanzhihong/flutter_bluetooth_plugin/FlutterBluetoothPlugin.kt',
+    ).readAsStringSync();
+
+    expect(
+      source,
+      contains(
+          'stringListArgument(call, "serviceUuids").forEach(::normalizeUuid)'),
+    );
+    expect(source, isNot(contains('gatts[device.address]?.services')));
+    expect(source, contains('runCatching { adapter?.address }'));
+    expect(source, contains('private fun wireIncludedServices('));
+    expect(source, contains('orderServicesByIncludedDependency'));
+    expect(
+      source,
+      contains('Android does not synthesize the Client Characteristic'),
+      reason:
+          'Android local notify/indicate characteristics must expose a CCCD '
+          'or central devices cannot subscribe.',
+    );
+    expect(
+        source,
+        contains(
+            'if (supportsSubscriptions && CCCD_UUID !in descriptorUuids)'));
+    expect(source, isNot(contains('sendClassicConnection("",')));
+    expect(source, contains('markPermissionsRequested(permissions)'));
+    expect(source, contains('PERMISSION_PREFERENCES'));
+    expect(source, contains('"notDetermined"'));
+    expect(source, contains('"permanentlyDenied"'));
+    expect(source, contains('Manifest.permission.BLUETOOTH_SCAN'));
+    expect(source, contains('Manifest.permission.BLUETOOTH_CONNECT'));
+    expect(source, contains('Manifest.permission.BLUETOOTH_ADVERTISE'));
+    expect(source, contains('applicableRuntimePermissions()'));
+    expect(source, contains('ACTION_APPLICATION_DETAILS_SETTINGS'));
   });
 }
 

@@ -291,6 +291,61 @@ void main() {
     );
   });
 
+  test('BluetoothScanStateEvent decodes lifecycle and stop reason', () {
+    final started = BluetoothScanStateEvent.fromMap(<String, dynamic>{
+      'type': 'scanState',
+      'state': 'started',
+    });
+    final stopped = BluetoothScanStateEvent.fromMap(<String, dynamic>{
+      'type': 'scanState',
+      'state': 'stopped',
+      'reason': 'adapter_off',
+      'message': 'Bluetooth was disabled',
+    });
+
+    expect(started.state, BluetoothScanState.started);
+    expect(started.reason, isNull);
+    expect(stopped.state, BluetoothScanState.stopped);
+    expect(stopped.reason, BluetoothScanStopReason.adapterOff);
+    expect(stopped.message, 'Bluetooth was disabled');
+    expect(stopped.type, BluetoothScanEventType.state);
+    expect(stopped.toMap()['type'], 'scanState');
+    expect(stopped.toMap()['reason'], 'adapterOff');
+    expect(
+      () => BluetoothScanStateEvent.fromMap(<String, dynamic>{'state': 1}),
+      throwsFormatException,
+    );
+  });
+
+  test('BluetoothScanEvent dispatches typed scan events', () {
+    final state = BluetoothScanEvent.fromMap(<String, dynamic>{
+      'type': 'scan-state',
+      'state': 'started',
+    });
+    final result = BluetoothScanEvent.fromMap(<String, dynamic>{
+      'type': 'scan_result',
+      'device': <String, dynamic>{'id': 'device-1'},
+      'rssi': -61,
+    });
+    final error = BluetoothScanEvent.fromMap(<String, dynamic>{
+      'type': 'scanError',
+      'code': 2,
+      'message': 'registration failed',
+    });
+
+    expect(state, isA<BluetoothScanStateEvent>());
+    expect(result, isA<BluetoothScanResultEvent>());
+    expect(error, isA<BluetoothScanErrorEvent>());
+    expect((result as BluetoothScanResultEvent).result.device.id, 'device-1');
+    expect((error as BluetoothScanErrorEvent).error.code, 2);
+    expect(result.toMap()['type'], 'scanResult');
+    expect(error.toMap()['type'], 'scanError');
+    expect(
+      () => BluetoothScanEvent.fromMap(<String, dynamic>{'type': 'adapter'}),
+      throwsFormatException,
+    );
+  });
+
   test('GATT server event deviceId is optional but event is required', () {
     final serviceAdded = BluetoothGattServerEvent.fromMap(<String, dynamic>{
       'event': 'serviceAdded',

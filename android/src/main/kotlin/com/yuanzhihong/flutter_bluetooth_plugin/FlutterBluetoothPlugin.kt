@@ -79,7 +79,7 @@ class FlutterBluetoothPlugin :
     private var activeScanMode: String = "ble"
     private var allowDuplicateScanResults = false
     private val seenScanDevices = mutableSetOf<String>()
-    private val stopScanRunnable = Runnable { stopScanInternal() }
+    private val stopScanRunnable = Runnable { stopScanInternal("timeout") }
 
     private val gatts = mutableMapOf<String, BluetoothGatt>()
     private val connectionStates = mutableMapOf<String, String>()
@@ -126,13 +126,13 @@ class FlutterBluetoothPlugin :
                         BluetoothAdapter.ACTION_STATE_CHANGED -> {
                             val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
                             if (state == BluetoothAdapter.STATE_OFF) {
-                                stopScanInternal()
+                                handleAdapterOff()
                             }
                             sendEvent(mapOf("type" to "adapterState", "state" to adapterStateString(state)))
                         }
                         BluetoothDevice.ACTION_FOUND -> handleClassicDeviceFound(intent)
                         BluetoothDevice.ACTION_BOND_STATE_CHANGED -> handleBondStateChanged(intent)
-                        BluetoothAdapter.ACTION_DISCOVERY_FINISHED -> classicDiscoveryActive = false
+                        BluetoothAdapter.ACTION_DISCOVERY_FINISHED -> handleClassicDiscoveryFinished()
                     }
                 }
             }
@@ -241,7 +241,7 @@ class FlutterBluetoothPlugin :
                 "openBluetoothSettings" -> openBluetoothSettings(result)
                 "startScan" -> startScan(call, result)
                 "stopScan" -> {
-                    stopScanInternal()
+                    stopScanInternal("cancelled")
                     result.success(null)
                 }
                 "getBondedDevices" -> getBondedDevices(result)
@@ -308,6 +308,7 @@ class FlutterBluetoothPlugin :
         }
         val result = pendingPermissionResult ?: return true
         pendingPermissionResult = null
+        markPermissionsRequested(permissions)
         result.success(permissionMap())
         return true
     }
@@ -352,8 +353,11 @@ class FlutterBluetoothPlugin :
         return mapOf(
             "isSupported" to (adapter != null),
             "state" to currentAdapterStateString(),
-            "name" to if (hasConnectPermission()) adapter?.name else null,
-            "address" to if (hasConnectPermission()) adapter?.address else null,
+            // getAddress() additionally requires the signature-level
+            // LOCAL_MAC_ADDRESS permission on recent Android releases. Treat it
+            // as optional so adapter capability discovery remains usable.
+            "name" to if (hasConnectPermission()) runCatching { adapter?.name }.getOrNull() else null,
+            "address" to if (hasConnectPermission()) runCatching { adapter?.address }.getOrNull() else null,
             "isBleSupported" to context.packageManager.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH_LE),
             "isMultipleAdvertisementSupported" to (adapter?.isMultipleAdvertisementSupported == true),
             "isOffloadedFilteringSupported" to (adapter?.isOffloadedFilteringSupported == true),
@@ -405,29 +409,48 @@ class FlutterBluetoothPlugin :
         if (Build.VERSION.SDK_INT < minSdk) {
             return "notApplicable"
         }
-        return if (context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) {
-            "granted"
-        } else if (activity?.shouldShowRequestPermissionRationale(permission) == false) {
-            "denied"
-        } else {
-            "denied"
+        if (context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) {
+            return "granted"
         }
+        return resolveRuntimePermissionStatus(
+            granted = false,
+            requested = wasPermissionRequested(permission),
+            canShowRationale = activity?.shouldShowRequestPermissionRationale(permission),
+        )
     }
 
     private fun locationPermissionStatus(): String {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             return "notApplicable"
         }
-        val permission = Manifest.permission.ACCESS_FINE_LOCATION
-        return if (context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) {
-            "granted"
-        } else {
-            "denied"
+        return permissionStatus(Manifest.permission.ACCESS_FINE_LOCATION, Build.VERSION_CODES.M)
+    }
+
+    private fun permissionPreferences() =
+        context.getSharedPreferences(PERMISSION_PREFERENCES, Context.MODE_PRIVATE)
+
+    private fun wasPermissionRequested(permission: String): Boolean {
+        return permissionPreferences().getBoolean(permissionRequestedKey(permission), false)
+    }
+
+    private fun markPermissionsRequested(permissions: Array<out String>) {
+        markPermissionsRequested(permissions.toList())
+    }
+
+    private fun markPermissionsRequested(permissions: List<String>) {
+        val editor = permissionPreferences().edit()
+        permissions.forEach { permission ->
+            editor.putBoolean(permissionRequestedKey(permission), true)
         }
+        editor.apply()
+    }
+
+    private fun permissionRequestedKey(permission: String): String {
+        return "requested_$permission"
     }
 
     private fun requestPermissions(result: Result) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || adapter == null) {
             result.success(permissionMap())
             return
         }
@@ -441,14 +464,7 @@ class FlutterBluetoothPlugin :
             return
         }
 
-        val permissions = mutableListOf<String>()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            permissions += Manifest.permission.BLUETOOTH_SCAN
-            permissions += Manifest.permission.BLUETOOTH_CONNECT
-            permissions += Manifest.permission.BLUETOOTH_ADVERTISE
-        } else {
-            permissions += Manifest.permission.ACCESS_FINE_LOCATION
-        }
+        val permissions = applicableRuntimePermissions()
         val missing = permissions.filter { context.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (missing.isEmpty()) {
             result.success(permissionMap())
@@ -458,6 +474,7 @@ class FlutterBluetoothPlugin :
         pendingPermissionResult = result
         try {
             activity.requestPermissions(missing.toTypedArray(), REQUEST_PERMISSIONS_CODE)
+            markPermissionsRequested(missing)
         } catch (error: Exception) {
             pendingPermissionResult = null
             throw error
@@ -498,11 +515,63 @@ class FlutterBluetoothPlugin :
     }
 
     private fun openBluetoothSettings(result: Result) {
-        val intent = Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS).apply {
+        val permissionsPermanentlyDenied = applicableRuntimePermissions().any { permission ->
+            permissionStatus(permission, if (permission == Manifest.permission.ACCESS_FINE_LOCATION) {
+                Build.VERSION_CODES.M
+            } else {
+                Build.VERSION_CODES.S
+            }) == "permanentlyDenied"
+        }
+        val intent = if (permissionsPermanentlyDenied) {
+            Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = android.net.Uri.parse("package:${context.packageName}")
+            }
+        } else {
+            Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS)
+        }.apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         context.startActivity(intent)
         result.success(null)
+    }
+
+    private fun applicableRuntimePermissions(): List<String> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return emptyList()
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            listOf(
+                Manifest.permission.BLUETOOTH_SCAN,
+                Manifest.permission.BLUETOOTH_CONNECT,
+                Manifest.permission.BLUETOOTH_ADVERTISE,
+            )
+        } else {
+            listOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun handleAdapterOff() {
+        stopScanInternal("adapterOff")
+        failAllPendingGattOperations(
+            "adapter_off",
+            "Bluetooth was turned off before the GATT operation completed.",
+        )
+        val disconnectedDeviceIds = connectionStates.keys.toList()
+        closeAllGatts()
+        disconnectedDeviceIds.forEach { deviceId ->
+            sendConnectionState(deviceId, "disconnected", null)
+        }
+        stopAdvertisingInternal("bluetooth_unavailable", "Bluetooth was turned off while advertising.")
+        cancelGattServerServiceRegistration(
+            "bluetooth_unavailable",
+            "Bluetooth was turned off while registering GATT services.",
+        )
+        closeGattServer()
+        stopClassicServerInternal()
+        cancelAllPendingClassicConnections(
+            "bluetooth_unavailable",
+            "Bluetooth was turned off while connecting.",
+        )
+        closeAllClassicSockets()
     }
 
     @SuppressLint("MissingPermission")
@@ -532,7 +601,7 @@ class FlutterBluetoothPlugin :
         require(timeoutMs == null || timeoutMs >= 0) { "timeoutMs must be greater than or equal to 0." }
         val allowDuplicates = optionalBooleanArgument(call, "allowDuplicates") ?: false
 
-        stopScanInternal()
+        stopScanInternal("cancelled")
         seenScanDevices.clear()
         allowDuplicateScanResults = allowDuplicates
         activeScanMode = mode
@@ -559,25 +628,27 @@ class FlutterBluetoothPlugin :
                     adapter.cancelDiscovery()
                 }
                 if (!adapter.startDiscovery()) {
-                    stopScanInternal()
+                    stopScanInternal("error")
                     result.error("scan_failed", "Bluetooth Classic discovery could not be started.", null)
                     return
                 }
                 classicDiscoveryActive = true
             }
         } catch (error: Exception) {
-            stopScanInternal()
+            stopScanInternal("error")
             throw error
         }
 
         timeoutMs?.takeIf { it > 0 }?.let {
             mainHandler.postDelayed(stopScanRunnable, it)
         }
+        sendScanState("started")
         result.success(null)
     }
 
     @SuppressLint("MissingPermission")
-    private fun stopScanInternal() {
+    private fun stopScanInternal(reason: String = "cancelled") {
+        val wasScanning = isScanning()
         mainHandler.removeCallbacks(stopScanRunnable)
         scanCallback?.let { callback ->
             runCatching { scanner?.stopScan(callback) }
@@ -585,6 +656,18 @@ class FlutterBluetoothPlugin :
         scanCallback = null
         runCatching { adapter?.takeIf { it.isDiscovering }?.cancelDiscovery() }
         classicDiscoveryActive = false
+        if (wasScanning) {
+            sendScanState("stopped", reason)
+        }
+    }
+
+    private fun handleClassicDiscoveryFinished() {
+        if (!classicDiscoveryActive) return
+        classicDiscoveryActive = false
+        if (scanCallback == null) {
+            mainHandler.removeCallbacks(stopScanRunnable)
+            sendScanState("stopped", "completed")
+        }
     }
 
     private fun createScanCallback(): ScanCallback {
@@ -602,9 +685,8 @@ class FlutterBluetoothPlugin :
 
             override fun onScanFailed(errorCode: Int) {
                 runOnMainThread {
-                    if (scanCallback === this) {
-                        stopScanInternal()
-                    }
+                    if (scanCallback !== this) return@runOnMainThread
+                    stopScanInternal("error")
                     sendEvent(
                         mapOf(
                             "type" to "scanError",
@@ -712,11 +794,11 @@ class FlutterBluetoothPlugin :
             result.error("permission_denied", "BLUETOOTH_CONNECT permission is required.", null)
             return
         }
-        val serviceUuids = stringListArgument(call, "serviceUuids").map(::normalizeUuid).toSet()
+        // BluetoothManager has no service-filtered connected-device query. Filtering
+        // BluetoothGatt.services here would omit devices whose services have not
+        // been discovered yet, so return the platform's authoritative GATT list.
+        stringListArgument(call, "serviceUuids").forEach(::normalizeUuid)
         val devices = bluetoothManager?.getConnectedDevices(BluetoothProfile.GATT)
-            ?.filter { device ->
-                serviceUuids.isEmpty() || gatts[device.address]?.services?.any { it.uuid in serviceUuids } == true
-            }
             ?.map { deviceMap(it, isConnected = true) }
             ?: emptyList()
         result.success(devices)
@@ -858,13 +940,25 @@ class FlutterBluetoothPlugin :
         result.success(connectionStates[deviceId] ?: "disconnected")
     }
 
+    private fun connectedGatt(
+        deviceId: String,
+        result: Result,
+    ): BluetoothGatt? {
+        val gatt = gatts[deviceId]
+        if (gatt == null || connectionStates[deviceId] != "connected") {
+            result.error("not_connected", "Device is not connected.", null)
+            return null
+        }
+        return gatt
+    }
+
     @SuppressLint("MissingPermission")
     private fun discoverServices(
         call: MethodCall,
         result: Result,
     ) {
         val deviceId = requiredStringArgument(call, "deviceId")
-        val gatt = gatts[deviceId] ?: return result.error("not_connected", "Device is not connected.", null)
+        val gatt = connectedGatt(deviceId, result) ?: return
         if (!beginGattOperation(deviceId, "discoverServices", deviceId, pendingServiceDiscoveries, result)) return
         if (!gatt.discoverServices()) {
             takeGattOperation("discoverServices", deviceId, pendingServiceDiscoveries)
@@ -878,7 +972,7 @@ class FlutterBluetoothPlugin :
         result: Result,
     ) {
         val request = characteristicRequest(call) ?: return result.error("invalid_arguments", "Missing characteristic arguments.", null)
-        val gatt = gatts[request.deviceId] ?: return result.error("not_connected", "Device is not connected.", null)
+        val gatt = connectedGatt(request.deviceId, result) ?: return
         val characteristic = findCharacteristic(gatt, request.serviceUuid, request.characteristicUuid)
             ?: return result.error("characteristic_not_found", "Characteristic was not found. Discover services first.", null)
         if (characteristic.properties and BluetoothGattCharacteristic.PROPERTY_READ == 0) {
@@ -899,7 +993,7 @@ class FlutterBluetoothPlugin :
         result: Result,
     ) {
         val request = characteristicRequest(call) ?: return result.error("invalid_arguments", "Missing characteristic arguments.", null)
-        val gatt = gatts[request.deviceId] ?: return result.error("not_connected", "Device is not connected.", null)
+        val gatt = connectedGatt(request.deviceId, result) ?: return
         val characteristic = findCharacteristic(gatt, request.serviceUuid, request.characteristicUuid)
             ?: return result.error("characteristic_not_found", "Characteristic was not found. Discover services first.", null)
         val value = requiredByteArrayArgument(call, "value")
@@ -920,20 +1014,6 @@ class FlutterBluetoothPlugin :
         }
         val key = characteristicKey(request.deviceId, request.serviceUuid, request.characteristicUuid)
 
-        if (writeType == BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) {
-            if (hasPendingGattOperation(request.deviceId)) {
-                result.error(
-                    "operation_in_progress",
-                    "Another GATT operation is already in progress for this device.",
-                    null,
-                )
-                return
-            }
-            val started = writeCharacteristicCompat(gatt, characteristic, value, writeType)
-            if (started) result.success(null) else result.error("write_failed", "writeCharacteristic returned false.", null)
-            return
-        }
-
         if (!beginGattOperation(request.deviceId, "writeCharacteristic", key, pendingCharacteristicWrites, result)) return
         if (!writeCharacteristicCompat(gatt, characteristic, value, writeType)) {
             takeGattOperation("writeCharacteristic", key, pendingCharacteristicWrites)
@@ -947,7 +1027,7 @@ class FlutterBluetoothPlugin :
         result: Result,
     ) {
         val request = characteristicRequest(call) ?: return result.error("invalid_arguments", "Missing characteristic arguments.", null)
-        val gatt = gatts[request.deviceId] ?: return result.error("not_connected", "Device is not connected.", null)
+        val gatt = connectedGatt(request.deviceId, result) ?: return
         val characteristic = findCharacteristic(gatt, request.serviceUuid, request.characteristicUuid)
             ?: return result.error("characteristic_not_found", "Characteristic was not found. Discover services first.", null)
         val enable = requiredBooleanArgument(call, "enable")
@@ -993,7 +1073,7 @@ class FlutterBluetoothPlugin :
         result: Result,
     ) {
         val request = descriptorRequest(call) ?: return result.error("invalid_arguments", "Missing descriptor arguments.", null)
-        val gatt = gatts[request.deviceId] ?: return result.error("not_connected", "Device is not connected.", null)
+        val gatt = connectedGatt(request.deviceId, result) ?: return
         val descriptor = findDescriptor(gatt, request)
             ?: return result.error("descriptor_not_found", "Descriptor was not found. Discover services first.", null)
         val key = descriptorKey(request.deviceId, request.serviceUuid, request.characteristicUuid, request.descriptorUuid)
@@ -1010,7 +1090,7 @@ class FlutterBluetoothPlugin :
         result: Result,
     ) {
         val request = descriptorRequest(call) ?: return result.error("invalid_arguments", "Missing descriptor arguments.", null)
-        val gatt = gatts[request.deviceId] ?: return result.error("not_connected", "Device is not connected.", null)
+        val gatt = connectedGatt(request.deviceId, result) ?: return
         val descriptor = findDescriptor(gatt, request)
             ?: return result.error("descriptor_not_found", "Descriptor was not found. Discover services first.", null)
         val key = descriptorKey(request.deviceId, request.serviceUuid, request.characteristicUuid, request.descriptorUuid)
@@ -1028,7 +1108,7 @@ class FlutterBluetoothPlugin :
         result: Result,
     ) {
         val deviceId = requiredStringArgument(call, "deviceId")
-        val gatt = gatts[deviceId] ?: return result.error("not_connected", "Device is not connected.", null)
+        val gatt = connectedGatt(deviceId, result) ?: return
         if (!beginGattOperation(deviceId, "readRssi", deviceId, pendingRssiReads, result)) return
         if (!gatt.readRemoteRssi()) {
             takeGattOperation("readRssi", deviceId, pendingRssiReads)
@@ -1043,7 +1123,7 @@ class FlutterBluetoothPlugin :
     ) {
         val deviceId = requiredStringArgument(call, "deviceId")
         val mtu = requiredIntArgument(call, "mtu", MIN_MTU, MAX_MTU)
-        val gatt = gatts[deviceId] ?: return result.error("not_connected", "Device is not connected.", null)
+        val gatt = connectedGatt(deviceId, result) ?: return
         if (!beginGattOperation(deviceId, "requestMtu", deviceId, pendingMtuRequests, result)) return
         if (!gatt.requestMtu(mtu)) {
             takeGattOperation("requestMtu", deviceId, pendingMtuRequests)
@@ -1056,10 +1136,7 @@ class FlutterBluetoothPlugin :
         result: Result,
     ) {
         val deviceId = requiredStringArgument(call, "deviceId")
-        if (!gatts.containsKey(deviceId)) {
-            result.error("not_connected", "Device is not connected.", null)
-            return
-        }
+        connectedGatt(deviceId, result) ?: return
         optionalBooleanArgument(call, "withoutResponse")
         result.success(lastKnownMtu(deviceId) - 3)
     }
@@ -1074,7 +1151,7 @@ class FlutterBluetoothPlugin :
             return
         }
         val deviceId = requiredStringArgument(call, "deviceId")
-        val gatt = gatts[deviceId] ?: return result.error("not_connected", "Device is not connected.", null)
+        val gatt = connectedGatt(deviceId, result) ?: return
         val txPhy = androidPhy(requiredStringArgument(call, "txPhy"))
         val rxPhy = androidPhy(requiredStringArgument(call, "rxPhy"))
         val phyOptions = optionalIntArgument(call, "phyOptions") ?: 0
@@ -1092,7 +1169,7 @@ class FlutterBluetoothPlugin :
             result.success(mapOf("deviceId" to deviceId, "txPhy" to "unknown", "rxPhy" to "unknown"))
             return
         }
-        val gatt = gatts[deviceId] ?: return result.error("not_connected", "Device is not connected.", null)
+        val gatt = connectedGatt(deviceId, result) ?: return
         if (!beginGattOperation(deviceId, "readPhy", deviceId, pendingPhyReads, result)) return
         gatt.readPhy()
     }
@@ -1110,7 +1187,7 @@ class FlutterBluetoothPlugin :
             "balanced" -> BluetoothGatt.CONNECTION_PRIORITY_BALANCED
             else -> throw IllegalArgumentException("priority must be balanced, high, or lowPower.")
         }
-        val gatt = gatts[deviceId] ?: return result.error("not_connected", "Device is not connected.", null)
+        val gatt = connectedGatt(deviceId, result) ?: return
         result.success(gatt.requestConnectionPriority(priority))
     }
 
@@ -1619,6 +1696,19 @@ class FlutterBluetoothPlugin :
         )
     }
 
+    private fun sendScanState(
+        state: String,
+        reason: String? = null,
+    ) {
+        sendEvent(
+            mapOf(
+                "type" to "scanState",
+                "state" to state,
+                "reason" to reason,
+            ).withoutNullValues(),
+        )
+    }
+
     private fun sendPhyEvent(
         deviceId: String,
         txPhy: Int,
@@ -1871,6 +1961,10 @@ class FlutterBluetoothPlugin :
         require(services.map { it.uuid }.toSet().size == services.size) {
             "services must not contain duplicate UUIDs."
         }
+        wireIncludedServices(rawServices, services)
+        // Included services must be registered before the services that refer
+        // to them so Android can resolve their assigned instance IDs.
+        val orderedServices = orderServicesByIncludedDependency(services)
 
         val server = ensureGattServer() ?: return result.error("unsupported", "Unable to open a GATT server.", null)
         server.clearServices()
@@ -1885,9 +1979,61 @@ class FlutterBluetoothPlugin :
             result.success(null)
             return
         }
-        pendingGattServerServices = ArrayDeque(services)
+        pendingGattServerServices = ArrayDeque(orderedServices)
         pendingGattServerServicesResult = result
         addNextGattServerService()
+    }
+
+    private fun wireIncludedServices(
+        rawServices: List<*>,
+        services: List<BluetoothGattService>,
+    ) {
+        val servicesByUuid = services.associateBy { it.uuid }
+        rawServices.forEachIndexed { index, item ->
+            val serviceMap = item as? Map<*, *>
+                ?: throw IllegalArgumentException("services[$index] must be a Map.")
+            val service = services[index]
+            optionalMapList(serviceMap, "includedServices").forEachIndexed { includedIndex, includedValue ->
+                require(includedValue is String && includedValue.isNotBlank()) {
+                    "services[$index].includedServices[$includedIndex] must be a non-blank String."
+                }
+                val includedUuid = normalizeUuid(includedValue)
+                require(includedUuid != service.uuid) {
+                    "services[$index].includedServices[$includedIndex] must not reference its parent service."
+                }
+                val includedService = servicesByUuid[includedUuid]
+                    ?: throw IllegalArgumentException(
+                        "services[$index].includedServices[$includedIndex] references an unknown service UUID.",
+                    )
+                // BluetoothGattService.addService() is the public API for
+                // adding included services to a local service.
+                require(service.addService(includedService)) {
+                    "services[$index] contains a duplicate or invalid included service ${includedUuid}."
+                }
+            }
+        }
+    }
+
+    private fun orderServicesByIncludedDependency(
+        services: List<BluetoothGattService>,
+    ): List<BluetoothGattService> {
+        val visiting = mutableSetOf<UUID>()
+        val visited = mutableSetOf<UUID>()
+        val ordered = mutableListOf<BluetoothGattService>()
+
+        fun visit(service: BluetoothGattService) {
+            if (visited.contains(service.uuid)) return
+            require(visiting.add(service.uuid)) {
+                "includedServices must not contain a dependency cycle at ${service.uuid}."
+            }
+            service.includedServices.forEach(::visit)
+            visiting.remove(service.uuid)
+            visited.add(service.uuid)
+            ordered.add(service)
+        }
+
+        services.forEach(::visit)
+        return ordered
     }
 
     @SuppressLint("MissingPermission")
@@ -2025,10 +2171,14 @@ class FlutterBluetoothPlugin :
         @Suppress("DEPRECATION")
         characteristic.value = value.copyOf()
         val descriptors = optionalMapList(map, "descriptors")
+        val descriptorUuids = mutableSetOf<UUID>()
         descriptors.forEachIndexed { index, item ->
             val descriptorMap = item as? Map<*, *>
                 ?: throw IllegalArgumentException("characteristic.descriptors[$index] must be a Map.")
             val descriptorUuid = normalizeUuid(requiredMapString(descriptorMap, "uuid", "descriptor"))
+            require(descriptorUuids.add(descriptorUuid)) {
+                "characteristic $uuid contains duplicate descriptor $descriptorUuid."
+            }
             val descriptor = BluetoothGattDescriptor(
                 descriptorUuid,
                 BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE,
@@ -2039,6 +2189,28 @@ class FlutterBluetoothPlugin :
                 descriptor.value?.copyOf() ?: ByteArray(0)
             require(characteristic.addDescriptor(descriptor)) {
                 "characteristic $uuid contains duplicate descriptor $descriptorUuid."
+            }
+        }
+
+        // Android does not synthesize the Client Characteristic Configuration
+        // Descriptor for local GATT servers. Without 0x2902, centrals cannot
+        // subscribe even when PROPERTY_NOTIFY/PROPERTY_INDICATE is advertised.
+        val supportsSubscriptions = properties and (
+            BluetoothGattCharacteristic.PROPERTY_NOTIFY or
+                BluetoothGattCharacteristic.PROPERTY_INDICATE
+            ) != 0
+        if (supportsSubscriptions && CCCD_UUID !in descriptorUuids) {
+            val cccd = BluetoothGattDescriptor(
+                CCCD_UUID,
+                BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE,
+            )
+            // Both notification and indication bits start disabled.
+            @Suppress("DEPRECATION")
+            cccd.value = ByteArray(2)
+            descriptorValues[descriptorKey("local", serviceUuid, uuid.toString(), CCCD_UUID.toString())] =
+                ByteArray(2)
+            require(characteristic.addDescriptor(cccd)) {
+                "characteristic $uuid could not add its CCC descriptor."
             }
         }
         return characteristic
@@ -2085,6 +2257,7 @@ class FlutterBluetoothPlugin :
         val serviceUuid = requiredStringArgument(call, "serviceUuid")
         val characteristicUuid = requiredStringArgument(call, "characteristicUuid")
         val value = requiredByteArrayArgument(call, "value")
+        require(value.size <= 512) { "value must not exceed the 512-byte GATT attribute limit." }
         val characteristic = findLocalCharacteristic(serviceUuid, characteristicUuid)
             ?: return result.error("characteristic_not_found", "Local characteristic was not found.", null)
         localCharacteristicValues[characteristicKey("local", serviceUuid, characteristicUuid)] = value
@@ -2107,6 +2280,7 @@ class FlutterBluetoothPlugin :
         val characteristic = findLocalCharacteristic(serviceUuid, characteristicUuid)
             ?: return result.error("characteristic_not_found", "Local characteristic was not found.", null)
         val value = requiredByteArrayArgument(call, "value")
+        require(value.size <= 512) { "value must not exceed the 512-byte GATT attribute limit." }
         val confirm = optionalBooleanArgument(call, "confirm") ?: false
         val requiredProperty = if (confirm) {
             BluetoothGattCharacteristic.PROPERTY_INDICATE
@@ -2622,9 +2796,10 @@ class FlutterBluetoothPlugin :
                     sendClassicConnection(deviceId, "connected", null)
                     startClassicReadLoop(deviceId, socket)
                 } catch (error: Exception) {
-                    if (classicServerRunning && classicServerSocket === serverSocket) {
-                        sendClassicConnection("", "disconnected", error.message)
-                    }
+                    // The failed operation is server-socket acceptance, not a
+                    // connection to a known remote device. Classic connection
+                    // events require a non-empty deviceId, so there is no valid
+                    // event to emit here.
                     break
                 }
             }
@@ -2784,9 +2959,9 @@ class FlutterBluetoothPlugin :
             "id" to device.address,
             "address" to device.address,
             "name" to device.safeName(),
-            "type" to deviceTypeString(device.type),
+            "type" to deviceTypeString(device.safeType()),
             "isConnected" to isConnected,
-            "isBonded" to (device.bondState == BluetoothDevice.BOND_BONDED),
+            "isBonded" to device.safeIsBonded(),
         ).withoutNullValues()
     }
 
@@ -2999,11 +3174,23 @@ class FlutterBluetoothPlugin :
         return runCatching { name }.getOrNull()
     }
 
+    @SuppressLint("MissingPermission")
+    private fun BluetoothDevice.safeType(): Int {
+        return runCatching { type }.getOrDefault(BluetoothDevice.DEVICE_TYPE_UNKNOWN)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun BluetoothDevice.safeIsBonded(): Boolean {
+        return runCatching { bondState == BluetoothDevice.BOND_BONDED }.getOrDefault(false)
+    }
+
     private fun optionalInitialByteArray(
         value: Any?,
         name: String,
     ): ByteArray {
-        return if (value == null) ByteArray(0) else decodeBluetoothBytes(value, name)
+        val bytes = if (value == null) ByteArray(0) else decodeBluetoothBytes(value, name)
+        require(bytes.size <= 512) { "$name must not exceed the 512-byte GATT attribute limit." }
+        return bytes
     }
 
     private fun requiredByteArrayArgument(
@@ -3208,6 +3395,7 @@ class FlutterBluetoothPlugin :
     companion object {
         private const val REQUEST_PERMISSIONS_CODE = 8711
         private const val REQUEST_ENABLE_CODE = 8712
+        private const val PERMISSION_PREFERENCES = "flutter_bluetooth_plugin_permissions"
         private const val ANDROID_STATUS_SUCCESS = 0
         private const val MIN_MTU = 23
         private const val MAX_MTU = 517
@@ -3242,6 +3430,7 @@ class FlutterBluetoothPlugin :
             "notifyGattServerCharacteristic",
             "connectClassic",
             "startClassicServer",
+            "writeClassic",
         )
         private val CHARACTERISTIC_PROPERTIES = setOf(
             "broadcast",
@@ -3280,13 +3469,28 @@ internal fun decodeBluetoothBytes(
 internal fun normalizeBluetoothUuid(value: String): UUID {
     val normalized = value.trim().lowercase(Locale.US)
     require(normalized.isNotEmpty()) { "UUID must not be blank." }
+    val compact = normalized.replace("-", "")
     val expanded = when {
         normalized.matches(Regex("[0-9a-f]{4}")) -> "0000$normalized-0000-1000-8000-00805f9b34fb"
         normalized.matches(Regex("[0-9a-f]{8}")) -> "$normalized-0000-1000-8000-00805f9b34fb"
         normalized.matches(Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")) -> normalized
+        compact.length == 32 && compact.matches(Regex("[0-9a-f]{32}")) ->
+            "${compact.substring(0, 8)}-${compact.substring(8, 12)}-${compact.substring(12, 16)}-" +
+                "${compact.substring(16, 20)}-${compact.substring(20)}"
         else -> throw IllegalArgumentException("Invalid Bluetooth UUID: $value")
     }
     return UUID.fromString(expanded)
+}
+
+/** Maps Android permission state without conflating first use with a permanent denial. */
+internal fun resolveRuntimePermissionStatus(
+    granted: Boolean,
+    requested: Boolean,
+    canShowRationale: Boolean?,
+): String {
+    if (granted) return "granted"
+    if (!requested) return "notDetermined"
+    return if (canShowRationale == false) "permanentlyDenied" else "denied"
 }
 
 /** Applies a GATT server write chunk at [offset] without dropping untouched bytes. */

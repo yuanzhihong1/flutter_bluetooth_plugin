@@ -78,6 +78,36 @@ enum BluetoothScanMode {
   dual,
 }
 
+/// 扫描会话状态。
+enum BluetoothScanState {
+  /// 扫描或设备选择会话已经开始。
+  started,
+
+  /// 扫描或设备选择会话已经结束。
+  stopped,
+}
+
+/// 扫描会话结束原因。
+enum BluetoothScanStopReason {
+  /// 平台未提供或插件无法识别结束原因。
+  unknown,
+
+  /// 平台完成了一次有限扫描，例如 Classic discovery 或 Web 设备选择。
+  completed,
+
+  /// 达到 `startScan` 指定的超时时间。
+  timeout,
+
+  /// 调用了 `stopScan()`，或新的扫描替换了旧扫描。
+  cancelled,
+
+  /// 蓝牙适配器在扫描过程中关闭或变为不可用。
+  adapterOff,
+
+  /// 扫描因平台错误而终止。
+  error,
+}
+
 /// 扫描或连接结果中的蓝牙设备类型。
 enum BluetoothDeviceType {
   /// 原生平台未提供类型或返回了未识别值。
@@ -137,6 +167,9 @@ enum BluetoothGattServerEventType {
   serviceAdded,
 
   /// 中心设备连接状态发生变化。
+  ///
+  /// Apple 的 `CBPeripheralManager` 不提供中心连接回调，因此 iOS/macOS 不会在
+  /// 订阅前产生该事件；Android 会提供真实连接状态。
   connectionState,
 
   /// 中心设备读取本地特征。
@@ -146,9 +179,13 @@ enum BluetoothGattServerEventType {
   characteristicWrite,
 
   /// 中心设备读取本地描述符。
+  ///
+  /// 当前主要由 Android 上报；Apple 的 `CBPeripheralManager` 不暴露描述符级请求事件。
   descriptorRead,
 
   /// 中心设备写入本地描述符。
+  ///
+  /// 当前主要由 Android 上报；Apple 的 `CBPeripheralManager` 不暴露描述符级请求事件。
   descriptorWrite,
 
   /// 中心设备订阅特征通知或指示。
@@ -706,6 +743,170 @@ class BluetoothScanError {
   }
 }
 
+/// 统一扫描事件类型。
+///
+/// [BluetoothScanEvent] 使用该枚举区分扫描生命周期、扫描结果和异步错误。
+enum BluetoothScanEventType {
+  /// 扫描开始、停止及停止原因。
+  state,
+
+  /// 发现一个设备。
+  result,
+
+  /// 平台异步报告扫描错误。
+  error,
+}
+
+/// 统一扫描事件。
+///
+/// 该 sealed 类型保留原生 EventChannel 上 `scanState`、`scanResult`、`scanError`
+/// 的事件顺序。业务侧如果只关心某一类事件，可以继续使用 `scanStateChanges`、
+/// `scanResults` 或 `scanErrors` 这些便捷流。
+sealed class BluetoothScanEvent {
+  /// 创建扫描事件基类。
+  const BluetoothScanEvent({
+    required this.type,
+    this.raw = const <String, dynamic>{},
+  });
+
+  /// 从原生事件 Map 创建对应的扫描事件子类型。
+  factory BluetoothScanEvent.fromMap(Map<String, dynamic> map) {
+    final type = _requiredString(map, 'type');
+    if (_enumNamesMatch('scanState', type)) {
+      return BluetoothScanStateEvent.fromMap(map);
+    }
+    if (_enumNamesMatch('scanResult', type)) {
+      return BluetoothScanResultEvent(
+        result: BluetoothScanResult.fromMap(map),
+        raw: map,
+      );
+    }
+    if (_enumNamesMatch('scanError', type)) {
+      return BluetoothScanErrorEvent(
+        error: BluetoothScanError.fromMap(map),
+        raw: map,
+      );
+    }
+    throw FormatException(
+      'Expected "type" to be scanState, scanResult, or scanError.',
+      type,
+    );
+  }
+
+  /// 事件类别。
+  final BluetoothScanEventType type;
+
+  /// 未经裁剪的平台字段。
+  final Map<String, dynamic> raw;
+
+  /// 转为平台通道使用的标准 Map。
+  Map<String, dynamic> toMap();
+}
+
+/// 统一扫描流中的扫描结果事件。
+final class BluetoothScanResultEvent extends BluetoothScanEvent {
+  /// 创建扫描结果事件。
+  BluetoothScanResultEvent({
+    required this.result,
+    Map<String, dynamic>? raw,
+  }) : super(
+          type: BluetoothScanEventType.result,
+          raw: raw ?? result.raw,
+        );
+
+  /// 扫描结果。
+  final BluetoothScanResult result;
+
+  /// 转为平台通道使用的标准 Map。
+  @override
+  Map<String, dynamic> toMap() {
+    return <String, dynamic>{
+      'type': 'scanResult',
+      ...result.toMap(),
+    };
+  }
+}
+
+/// 统一扫描流中的异步扫描错误事件。
+final class BluetoothScanErrorEvent extends BluetoothScanEvent {
+  /// 创建扫描错误事件。
+  BluetoothScanErrorEvent({
+    required this.error,
+    Map<String, dynamic>? raw,
+  }) : super(
+          type: BluetoothScanEventType.error,
+          raw: raw ?? error.raw,
+        );
+
+  /// 扫描错误。
+  final BluetoothScanError error;
+
+  /// 转为平台通道使用的标准 Map。
+  @override
+  Map<String, dynamic> toMap() {
+    return <String, dynamic>{
+      'type': 'scanError',
+      ...error.toMap(),
+    };
+  }
+}
+
+/// 扫描会话生命周期事件。
+///
+/// 与 [BluetoothScanResult] 不同，本事件只描述扫描是否仍在运行以及为何结束，适合可靠地
+/// 驱动加载状态。停止事件的 [reason] 在平台能确定原因时非空。
+final class BluetoothScanStateEvent extends BluetoothScanEvent {
+  /// 创建扫描状态事件。
+  const BluetoothScanStateEvent({
+    required this.state,
+    this.reason,
+    this.message,
+    super.raw = const <String, dynamic>{},
+  }) : super(type: BluetoothScanEventType.state);
+
+  /// 从平台事件 Map 创建扫描状态事件。
+  factory BluetoothScanStateEvent.fromMap(Map<String, dynamic> map) {
+    return BluetoothScanStateEvent(
+      state: _enumValueFromWire(
+        BluetoothScanState.values,
+        map['state'],
+        BluetoothScanState.stopped,
+        'state',
+      ),
+      reason: map['reason'] == null
+          ? null
+          : _enumValueFromWire(
+              BluetoothScanStopReason.values,
+              map['reason'],
+              BluetoothScanStopReason.unknown,
+              'reason',
+            ),
+      message: _asNullableString(map['message'], field: 'message'),
+      raw: map,
+    );
+  }
+
+  /// 当前扫描状态。
+  final BluetoothScanState state;
+
+  /// 停止原因；[state] 为 [BluetoothScanState.started] 时通常为 `null`。
+  final BluetoothScanStopReason? reason;
+
+  /// 可选的平台说明。
+  final String? message;
+
+  /// 转为平台通道使用的标准 Map。
+  @override
+  Map<String, dynamic> toMap() {
+    return <String, dynamic>{
+      'type': 'scanState',
+      'state': state.name,
+      if (reason != null) 'reason': reason!.name,
+      if (message != null) 'message': message,
+    };
+  }
+}
+
 /// GATT 描述符。
 class BluetoothGattDescriptor {
   /// 创建 GATT 描述符。
@@ -872,7 +1073,8 @@ class BluetoothGattService {
   /// - [uuid]：服务 UUID，无默认值。
   /// - [isPrimary]：是否主服务，默认 `true`。
   /// - [characteristics]：特征列表，默认 `const <BluetoothGattCharacteristic>[]`。
-  /// - [includedServices]：包含的服务 UUID，默认 `const <String>[]`。平台支持有限，通常可为空。
+  /// - [includedServices]：包含的服务 UUID，默认 `const <String>[]`。注册本地 GATT Server 时，
+  ///   这些 UUID 必须引用同一服务列表中的其它服务；Android/iOS/macOS 会建立原生 include 引用。
   /// - [raw]：原生完整字段，默认 `const <String, dynamic>{}`。
   const BluetoothGattService({
     required this.uuid,

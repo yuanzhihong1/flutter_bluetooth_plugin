@@ -1,6 +1,6 @@
 # flutter_bluetooth_plugin
 
-[简体中文](README.zh-CN.md)
+[简体中文](https://github.com/yuanzhihong1/flutter_bluetooth_plugin/blob/main/README.zh-CN.md)
 
 A cross-platform Flutter Bluetooth plugin for Android, iOS, macOS, Linux,
 Windows, and Web. It gives Flutter apps one Dart API for the parts of Bluetooth
@@ -23,6 +23,7 @@ unsupported capabilities are surfaced consistently.
 - [What you can build](#what-you-can-build)
 - [Platform capability map](#platform-capability-map)
 - [Install](#install)
+- [API reference](https://pub.dev/documentation/flutter_bluetooth_plugin/latest/)
 - [Platform setup](#platform-setup)
 - [Quick start: scan first](#quick-start-scan-first)
 - [Recipes](#recipes)
@@ -31,6 +32,7 @@ unsupported capabilities are surfaced consistently.
 - [Platform notes](#platform-notes)
 - [Troubleshooting](#troubleshooting)
 - [Example app](#example-app)
+- [Contributing](#contributing)
 - [License](#license)
 
 ## What you can build
@@ -78,12 +80,16 @@ Add the package to your app:
 
 ```yaml
 dependencies:
-  flutter_bluetooth_plugin: ^3.0.0
+  flutter_bluetooth_plugin: ^4.0.0
 ```
 
-Version 3 keeps the package constraints from version 2: Dart 3.4 or newer and
-Flutter 3.3 or newer. Because Flutter bundles Dart, Flutter 3.22 is the first
-stable Flutter release that includes Dart 3.4.
+Version 4 requires Dart 3.4 or newer and Flutter 3.22 or newer. Flutter 3.22 is
+the first stable release that bundles Dart 3.4.
+
+The generated [API reference](https://pub.dev/documentation/flutter_bluetooth_plugin/latest/)
+documents every public method, model, and enum. The native API mapping and
+SDK audit are recorded in
+[`doc/native_api_audit.md`](https://github.com/yuanzhihong1/flutter_bluetooth_plugin/blob/main/doc/native_api_audit.md).
 
 Import the public API:
 
@@ -112,9 +118,21 @@ the host app:
 
 - Android 12+ uses `BLUETOOTH_SCAN`, `BLUETOOTH_CONNECT`, and
   `BLUETOOTH_ADVERTISE` as runtime permissions.
+- The plugin declares `BLUETOOTH_SCAN` with
+  `android:usesPermissionFlags="neverForLocation"`, so BLE scan results are not
+  treated as location access. Apps that derive physical location from scan
+  results must override this manifest flag and request location permission.
 - Android 6-11 needs location permission for BLE scan results, usually
   `ACCESS_FINE_LOCATION`.
 - Android 11 and lower also use `BLUETOOTH` and `BLUETOOTH_ADMIN`.
+
+`requestPermissions()` requests only the runtime permissions applicable to the
+current Android version and remembers prior requests, allowing
+`checkPermissions()` to distinguish `notDetermined`, `denied`, and
+`permanentlyDenied`. If every applicable permission is already granted, it
+returns the current map without showing a dialog. When a Bluetooth permission
+is permanently denied, `openBluetoothSettings()` opens the app settings page so
+the user can restore it.
 
 Recommended app flow:
 
@@ -141,8 +159,9 @@ Add usage descriptions to the host app `Info.plist`:
 
 Notes:
 
-- `requestPermissions()` initializes CoreBluetooth so the system can ask for
-  authorization.
+- `requestPermissions()` initializes CoreBluetooth, triggers the system
+  authorization flow, and waits for `CBManager.authorization` to leave
+  `notDetermined` (with a bounded fallback timeout).
 - Apps cannot turn Bluetooth on programmatically; guide the user to Settings.
 - iOS does not expose Classic Bluetooth RFCOMM to third-party apps.
 
@@ -211,9 +230,17 @@ if (adapterState != BluetoothAdapterState.poweredOn) {
   if (!opened) await bluetooth.openBluetoothSettings();
 }
 
-final scanSub = bluetooth.scanResults.listen((result) {
-  final name = result.device.name ?? result.localName ?? 'Unnamed';
-  print('$name ${result.device.id} RSSI=${result.rssi}');
+final scanSub = bluetooth.scanEvents.listen((event) {
+  if (event is BluetoothScanResultEvent) {
+    final result = event.result;
+    final name = result.device.name ?? result.localName ?? 'Unnamed';
+    print('$name ${result.device.id} RSSI=${result.rssi}');
+  } else if (event is BluetoothScanStateEvent &&
+      event.state == BluetoothScanState.stopped) {
+    print('scan stopped: ${event.reason}');
+  } else if (event is BluetoothScanErrorEvent) {
+    print('scan failed: ${event.error.message ?? event.error.code}');
+  }
 });
 
 await bluetooth.startScan(
@@ -450,8 +477,10 @@ await bluetooth.writeClassic(macAddress, Uint8List.fromList(<int>[1, 2, 3]));
 | API | Purpose | Platform notes |
 | --- | --- | --- |
 | `startScan(serviceUuids, timeout, allowDuplicates, scanMode)` | Starts BLE scan, Classic discovery, or Web chooser. | Empty `serviceUuids` means no BLE filter; best for diagnostics. |
-| `stopScan()` | Stops active scan/discovery. | Web cannot close the native chooser, but clears local selecting state. |
+| `stopScan()` | Stops active scan/discovery. | Web cannot close the native chooser, but marks the local session cancelled and suppresses stale chooser results. |
+| `scanEvents` | Emits unified `BluetoothScanEvent` values. | Keeps `scanState`, `scanResult`, and `scanError` ordering in one stream. |
 | `scanResults` | Emits `BluetoothScanResult`. | Subscribe before `startScan()` to avoid missing early results. |
+| `scanStateChanges` | Emits `BluetoothScanStateEvent`. | Use this to drive scan loading state and distinguish `completed`, `timeout`, `cancelled`, `adapterOff`, and `error`. |
 | `scanErrors` | Emits asynchronous `BluetoothScanError` failures. | Android and Windows can report failures after `startScan()` returns. |
 | `getBondedDevices()` | Lists paired/bonded devices. | Android/Linux are most complete; Apple has no public paired list. |
 | `getConnectedDevices(serviceUuids)` | Lists connected devices. | iOS/macOS/Web should usually pass target service UUIDs. |
@@ -481,7 +510,7 @@ await bluetooth.writeClassic(macAddress, Uint8List.fromList(<int>[1, 2, 3]));
 | --- | --- | --- |
 | `readRssi(deviceId)` | Reads signal strength. | Android/iOS/macOS require connection; Linux/Windows return cached advertisement RSSI; Web unsupported. |
 | `rssiUpdates` | Emits `BluetoothRssiEvent`. | Web stream stays empty. |
-| `requestMtu(deviceId, mtu)` | Negotiates or reads MTU/write length. | Android negotiates MTU; iOS/macOS return max write length; others return `0`. |
+| `requestMtu(deviceId, mtu)` | Negotiates or reads MTU/write length. | `mtu` must be 23-517. Android negotiates MTU; iOS/macOS return max write length; others return `0`. |
 | `getMaximumWriteLength(deviceId, withoutResponse)` | Returns writable payload size. | Android uses known MTU; iOS/macOS use native max write length; others return `0`. |
 | `mtuUpdates` | Emits MTU/write-length events. | Android emits after negotiation; iOS/macOS emit current write length. |
 | `setPreferredPhy(deviceId, txPhy, rxPhy, phyOptions)` | Requests BLE PHY. | Android 8+ only. |
@@ -497,14 +526,14 @@ await bluetooth.writeClassic(macAddress, Uint8List.fromList(<int>[1, 2, 3]));
 | API | Purpose | Platform notes |
 | --- | --- | --- |
 | `isPeripheralModeSupported()` | Checks local peripheral/advertising support. | Android/iOS/macOS can support it; Linux/Windows/Web return `false`. |
-| `setGattServerServices(services)` | Registers local GATT services. | Android/iOS/macOS only. |
+| `setGattServerServices(services)` | Registers local GATT services. | Android/iOS/macOS only; UUIDs must be valid 4/8/128-bit forms, values are limited to 512 bytes, and `includedServices` are wired by UUID. Android automatically adds the CCCD (`0x2902`) for `notify`/`indicate`. On Apple, `0x2901` values are UTF-8 text, `0x2904` remains raw bytes, and CoreBluetooth creates `0x2900`/`0x2902`/`0x2903` automatically. |
 | `clearGattServerServices()` | Removes local GATT services. | No-op where unsupported. |
 | `startAdvertising(advertisementData, scanResponse, settings)` | Starts BLE advertising. | Android supports the most fields; iOS/macOS use local name and service UUIDs. |
 | `stopAdvertising()` | Stops BLE advertising. | No-op where unsupported. |
 | `advertisingStateChanges` | Emits advertising started/stopped/error events. | Android includes error codes when available. |
 | `updateLocalCharacteristicValue(...)` | Updates the cached local characteristic value. | Use before read responses or before notify. |
 | `notifyGattServerCharacteristic(..., confirm)` | Sends notification or indication from the local server. | Android can target a device and confirm indications; iOS/macOS notify subscribed centrals. |
-| `gattServerEvents` | Emits local server events. | Read/write/subscription events on Android/iOS/macOS. |
+| `gattServerEvents` | Emits local server events. | Read/write/subscription events on Android/iOS/macOS. Apple cannot report a central connection before subscription because `CBPeripheralManager` has no connection callback. |
 
 ### Android Classic RFCOMM
 
@@ -527,10 +556,18 @@ await bluetooth.writeClassic(macAddress, Uint8List.fromList(<int>[1, 2, 3]));
 - `BluetoothPermissionStatus`: `unknown`, `notDetermined`, `granted`, `denied`,
   `restricted`, `permanentlyDenied`, `notApplicable`.
 - `BluetoothScanMode`: `ble`, `classic`, `dual`.
+- `BluetoothScanEventType`: `state`, `result`, `error`.
+- `BluetoothScanState`: `started`, `stopped`.
+- `BluetoothScanStopReason`: `unknown`, `completed`, `timeout`, `cancelled`,
+  `adapterOff`, `error`.
 - `BluetoothDeviceType`: `unknown`, `ble`, `classic`, `dual`.
 - `BluetoothConnectionState`: `disconnected`, `connecting`, `connected`,
   `disconnecting`, `unknown`.
 - `BluetoothBondState`: `none`, `bonding`, `bonded`, `unknown`.
+- `BluetoothGattServerEventType`: `unknown`, `serviceAdded`,
+  `connectionState`, `characteristicRead`, `characteristicWrite`,
+  `descriptorRead`, `descriptorWrite`, `subscribed`, `unsubscribed`,
+  `notificationSent`.
 - `BluetoothWriteType`: `withResponse`, `withoutResponse`.
 - `BluetoothConnectionPriority`: `balanced`, `high`, `lowPower`.
 - `BluetoothAdvertisingMode`: `lowPower`, `balanced`, `lowLatency`.
@@ -557,8 +594,16 @@ await bluetooth.writeClassic(macAddress, Uint8List.fromList(<int>[1, 2, 3]));
 - `BluetoothAdvertisingSettings`: advertising mode, TX power, connectable flag,
   and timeout.
 
-### Event models
+All characteristic, descriptor, local GATT, advertisement, and Classic
+payloads use `Uint8List`. Generic `List<int>` values are rejected by model
+decoders and MethodChannel responses.
 
+### Event and error models
+
+- `BluetoothScanEvent`
+- `BluetoothScanResultEvent`
+- `BluetoothScanErrorEvent`
+- `BluetoothScanStateEvent`
 - `BluetoothConnectionStateEvent`
 - `BluetoothScanError`
 - `BluetoothCharacteristicValueEvent`
@@ -599,7 +644,9 @@ Apple platforms support BLE central and CoreBluetooth peripheral mode, but do
 not expose Classic Bluetooth RFCOMM. Apps cannot enable Bluetooth directly. For
 connected-device lookup on iOS/macOS, pass target service UUIDs when possible.
 Peripheral advertising uses local name and service UUIDs; Android-only fields
-such as manufacturer data in advertising are ignored.
+such as manufacturer data in advertising are ignored. GATT operations now fail
+fast when the peripheral is no longer connected or when a characteristic does
+not expose the requested read, write, notify, or indicate property.
 
 ### Linux
 
@@ -620,7 +667,14 @@ not implemented.
 The Web backend wraps Web Bluetooth. It cannot passively scan; `startScan()`
 opens the browser chooser and returns one selected device as a scan result. The
 browser decides what devices and services are visible, and GATT access is limited
-to services authorized during selection.
+to services authorized during selection. Call it directly from a user gesture;
+the backend enters `requestDevice()` before any asynchronous availability check
+so transient activation is preserved. Multiple service UUIDs are separate OR
+filters, matching Android/Apple scan behavior. Web ignores `timeout` and
+`allowDuplicates`: the browser chooser cannot be cancelled by the page, so the
+local session remains active until the user selects or cancels; ending it early
+would discard a later valid selection. The backend also normalizes Bluetooth UUID
+aliases such as `180D` to canonical UUIDs for service caches and GATT lookups.
 
 ## Troubleshooting
 
@@ -690,6 +744,12 @@ flutter run
 For Web Bluetooth, run on HTTPS or localhost and press the scan button inside
 the app so the browser can open the device chooser.
 
+## Contributing
+
+See the [contribution guide](https://github.com/yuanzhihong1/flutter_bluetooth_plugin/blob/main/CONTRIBUTING.md)
+for repository tracking rules, documentation requirements, and validation
+commands.
+
 ## License
 
-This project is released under the [MIT License](LICENSE).
+This project is released under the [MIT License](https://github.com/yuanzhihong1/flutter_bluetooth_plugin/blob/main/LICENSE).

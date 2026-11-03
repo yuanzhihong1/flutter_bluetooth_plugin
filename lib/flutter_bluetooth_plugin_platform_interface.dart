@@ -113,14 +113,16 @@ abstract class FlutterBluetoothPluginPlatform extends PlatformInterface {
   /// `bluetoothAdvertise`、`locationWhenInUse` 等键；iOS/macOS 返回 `bluetooth`；Web
   /// 没有全局预授权，不支持时返回 `notApplicable`，已授权过设备时返回 `granted`，否则返回
   /// `notDetermined`。Linux/Windows 返回 `bluetooth`，有可用适配器时为 `granted`，否则为
-  /// `notApplicable`。
+  /// `notApplicable`。Android 会区分尚未请求、已拒绝、永久拒绝和已授权状态。
   Future<Map<String, BluetoothPermissionStatus>> checkPermissions() {
     throw UnimplementedError('checkPermissions() has not been implemented.');
   }
 
   /// 请求蓝牙相关权限。
   ///
-  /// 无参数。Android 会请求运行时权限；iOS/macOS 会初始化 CoreBluetooth 以触发系统授权；
+  /// 无参数。Android 会在一次系统请求中申请当前版本适用的扫描、连接和广播权限，并记录请求
+  /// 历史以区分 `denied`/`permanentlyDenied`；iOS/macOS 会初始化 CoreBluetooth、触发系统
+  /// 授权并等待状态确定；
   /// Web 不能预先弹出全局授权，需要在用户手势中通过 [startScan] 打开设备选择器；
   /// Linux/Windows 不会弹出蓝牙授权，直接返回当前可用性映射结果；建议在扫描、连接、
   /// 广播前调用，并检查返回值。
@@ -139,7 +141,8 @@ abstract class FlutterBluetoothPluginPlatform extends PlatformInterface {
 
   /// 打开系统蓝牙相关设置页。
   ///
-  /// 无参数。Android 打开蓝牙设置；iOS 打开当前 App 设置页；macOS 打开系统蓝牙设置页；
+  /// 无参数。Android 通常打开蓝牙设置；若蓝牙权限已被永久拒绝，则打开当前 App 设置页。
+  /// iOS 打开当前 App 设置页；macOS 打开系统蓝牙设置页；
   /// Linux 会尝试启动常见桌面蓝牙设置工具；Windows 打开系统蓝牙设置页；Web 没有可标准化
   /// 打开的蓝牙设置页，当前为空操作。
   Future<void> openBluetoothSettings() {
@@ -155,7 +158,8 @@ abstract class FlutterBluetoothPluginPlatform extends PlatformInterface {
   ///   iOS/macOS 上推荐传入目标服务 UUID 以提高可发现性；Android 可为空扫描全部；Web
   ///   会作为设备选择器 filters/optionalServices，后续需要访问 GATT 服务时应传入目标 UUID。
   /// - [timeout]：扫描超时，默认 `null` 表示不自动停止。推荐前台扫描使用
-  ///   `Duration(seconds: 10)` 到 `Duration(seconds: 15)`，避免耗电。
+  ///   `Duration(seconds: 10)` 到 `Duration(seconds: 15)`，避免耗电；Web 会忽略该参数，
+  ///   因为浏览器设备选择器不能由网页取消。
   /// - [allowDuplicates]：是否允许同一设备重复上报，默认 `false`。需要实时 RSSI
   ///   或广播数据变化时可设为 `true`，但会明显增加事件量。
   /// - [scanMode]：扫描模式，默认 [BluetoothScanMode.ble]。Android 支持
@@ -165,7 +169,8 @@ abstract class FlutterBluetoothPluginPlatform extends PlatformInterface {
   ///   Web 只支持 BLE 设备选择器，`classic` 会抛不支持，`dual` 仅使用 BLE 部分。
   ///
   /// Web 差异：不会持续被动扫描，会打开浏览器设备选择器；用户选中后 [scanResults]
-  /// 产生一条结果，RSSI 固定为 `0`，且 [timeout]/[allowDuplicates] 无法控制选择器。
+  /// 产生一条结果，RSSI 固定为 `0`。[timeout]/[allowDuplicates] 对浏览器选择器均不生效；
+  /// `timeout` 会被忽略，因为 `requestDevice()` 无法由网页取消。
   Future<void> startScan({
     List<String> serviceUuids = const <String>[],
     Duration? timeout,
@@ -193,6 +198,20 @@ abstract class FlutterBluetoothPluginPlatform extends PlatformInterface {
   Stream<BluetoothScanResult> get scanResults {
     throw UnimplementedError('scanResults has not been implemented.');
   }
+
+  /// 监听统一扫描事件。
+  ///
+  /// 该流保留扫描生命周期、扫描结果和异步扫描错误在原生 EventChannel 上的相对顺序。
+  /// 若只关心某一类事件，可以使用 [scanStateChanges]、[scanResults] 或 [scanErrors]。
+  Stream<BluetoothScanEvent> get scanEvents =>
+      const Stream<BluetoothScanEvent>.empty();
+
+  /// 监听扫描会话开始和结束。
+  ///
+  /// Android、iOS、macOS 与 Web 会报告由主动停止、超时、适配器关闭、用户完成选择或错误
+  /// 引起的状态变化。尚未实现生命周期事件的平台返回空流。
+  Stream<BluetoothScanStateEvent> get scanStateChanges =>
+      const Stream<BluetoothScanStateEvent>.empty();
 
   /// 监听异步扫描失败。
   ///
@@ -434,9 +453,9 @@ abstract class FlutterBluetoothPluginPlatform extends PlatformInterface {
   ///
   /// 参数：
   /// - [deviceId]：已连接设备标识，无默认值。
-  /// - [mtu]：期望 MTU，无默认值。Android 会向系统发起 MTU 协商，常用推荐值为
-  ///   `247`；确认外设支持且追求吞吐时可尝试 `517`。iOS/macOS 不开放 MTU 协商，会忽略
-  ///   [mtu] 并返回当前最大无响应写入长度；Linux/Windows/Web 返回 `0`。
+  /// - [mtu]：期望 MTU，取值范围为 23-517，无默认值。Android 会向系统发起 MTU 协商，
+  ///   常用推荐值为 `247`；确认外设支持且追求吞吐时可尝试 `517`。iOS/macOS 不开放 MTU
+  ///   协商，会忽略 [mtu] 并返回当前最大无响应写入长度；Linux/Windows/Web 返回 `0`。
   Future<int> requestMtu(String deviceId, int mtu) {
     throw UnimplementedError('requestMtu() has not been implemented.');
   }
@@ -599,7 +618,13 @@ abstract class FlutterBluetoothPluginPlatform extends PlatformInterface {
   ///
   /// 参数：
   /// - [services]：要暴露的服务列表，无默认值。Android/iOS/macOS 支持；Linux/Windows/Web 不支持。
-  ///   推荐先调用本方法，再调用 [startAdvertising]。
+  ///   推荐先调用本方法，再调用 [startAdvertising]。服务、特征和描述符 UUID 必须使用合法的
+  ///   4/8/128 位十六进制形式；属性值不能超过 ATT 规定的 512 字节。[BluetoothGattService.includedServices]
+  ///   必须引用同一列表中声明的其它服务 UUID。
+  ///
+  /// Apple 描述符差异：`0x2901` User Description 的字节值按 UTF-8 解码后交给 CoreBluetooth，
+  /// `0x2904` Presentation Format 继续使用原始字节；`0x2900`/`0x2902`/`0x2903` 由
+  /// CoreBluetooth 自动创建，无需重复传入。其它标准描述符受 CoreBluetooth 本地服务支持范围限制。
   Future<void> setGattServerServices(List<BluetoothGattService> services) {
     throw UnimplementedError(
       'setGattServerServices() has not been implemented.',

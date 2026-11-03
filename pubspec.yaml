@@ -1,10 +1,10 @@
 name: flutter_bluetooth_plugin
 description: A cross-platform Flutter Bluetooth plugin for BLE, GATT, advertising, BlueZ, WinRT, Web Bluetooth, and Android Classic RFCOMM.
-version: 3.0.0
+version: 4.0.0
 homepage: https://github.com/yuanzhihong1/flutter_bluetooth_plugin
 repository: https://github.com/yuanzhihong1/flutter_bluetooth_plugin
 issue_tracker: https://github.com/yuanzhihong1/flutter_bluetooth_plugin/issues
-documentation: https://github.com/yuanzhihong1/flutter_bluetooth_plugin#readme
+documentation: https://pub.dev/documentation/flutter_bluetooth_plugin/latest/
 topics:
   - bluetooth
   - ble
@@ -14,7 +14,7 @@ topics:
 
 environment:
   sdk: '>=3.4.0 <4.0.0'
-  flutter: '>=3.3.0'
+  flutter: '>=3.22.0'
 
 dependencies:
   flutter:

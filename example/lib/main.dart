@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bluetooth_plugin/flutter_bluetooth_plugin.dart';
 
@@ -70,7 +71,6 @@ class _BluetoothTesterPageState extends State<BluetoothTesterPage> {
   final List<String> _logs = <String>[];
 
   late final List<StreamSubscription<dynamic>> _subscriptions;
-  Timer? _scanTimer;
 
   String _platformVersion = '加载中...';
   bool _supported = false;
@@ -79,7 +79,9 @@ class _BluetoothTesterPageState extends State<BluetoothTesterPage> {
   bool _scanning = false;
   bool _advertising = false;
   bool _allowDuplicates = false;
-  BluetoothScanMode _scanMode = BluetoothScanMode.ble;
+  BluetoothScanMode _scanMode = defaultTargetPlatform == TargetPlatform.android
+      ? BluetoothScanMode.dual
+      : BluetoothScanMode.ble;
   BluetoothAdapterState _adapterState = BluetoothAdapterState.unknown;
   Map<String, BluetoothPermissionStatus> _permissions =
       <String, BluetoothPermissionStatus>{};
@@ -111,13 +113,27 @@ class _BluetoothTesterPageState extends State<BluetoothTesterPage> {
         setState(() => _adapterState = state);
         _addLog('适配器状态：${_adapterStateLabel(state)}');
       }),
-      _bluetooth.scanResults.listen((BluetoothScanResult result) {
+      _bluetooth.scanEvents.listen((BluetoothScanEvent event) {
         if (!mounted) return;
-        setState(() => _scanResults[result.device.id] = result);
-      }),
-      _bluetooth.scanErrors.listen((BluetoothScanError error) {
-        if (!mounted) return;
-        _addLog('扫描失败 ${error.code}：${error.message ?? '未知错误'}');
+        if (event is BluetoothScanResultEvent) {
+          final BluetoothScanResult result = event.result;
+          setState(() => _scanResults[result.device.id] = result);
+          return;
+        }
+        if (event is BluetoothScanStateEvent) {
+          final bool scanning = event.state == BluetoothScanState.started;
+          setState(() => _scanning = scanning);
+          if (event.state == BluetoothScanState.stopped) {
+            _addLog('扫描结束：${_scanStopReasonLabel(event.reason)}');
+          } else {
+            _addLog('扫描开始');
+          }
+          return;
+        }
+        if (event is BluetoothScanErrorEvent) {
+          final BluetoothScanError error = event.error;
+          _addLog('扫描失败 ${error.code}：${error.message ?? '未知错误'}');
+        }
       }),
       _bluetooth.connectionStateChanges.listen((
         BluetoothConnectionStateEvent event,
@@ -197,7 +213,6 @@ class _BluetoothTesterPageState extends State<BluetoothTesterPage> {
 
   @override
   void dispose() {
-    _scanTimer?.cancel();
     for (final StreamSubscription<dynamic> subscription in _subscriptions) {
       subscription.cancel();
     }
@@ -1042,13 +1057,13 @@ class _BluetoothTesterPageState extends State<BluetoothTesterPage> {
   Future<void> _readPlatformState() async {
     final String version = await _bluetooth.getPlatformVersion() ?? '未知平台';
     final bool supported = await _bluetooth.isSupported();
-    final bool peripheralSupported = await _bluetooth
-        .isPeripheralModeSupported();
+    final bool peripheralSupported =
+        await _bluetooth.isPeripheralModeSupported();
     final BluetoothAdapterState state = await _bluetooth.getAdapterState();
     final bool scanning = await _bluetooth.isScanning();
     final BluetoothAdapterInfo adapterInfo = await _bluetooth.getAdapterInfo();
-    final Map<String, BluetoothPermissionStatus> permissions = await _bluetooth
-        .checkPermissions();
+    final Map<String, BluetoothPermissionStatus> permissions =
+        await _bluetooth.checkPermissions();
     if (!mounted) return;
     setState(() {
       _platformVersion = version;
@@ -1070,8 +1085,8 @@ class _BluetoothTesterPageState extends State<BluetoothTesterPage> {
       }
       final bool changed = await _bluetooth.setAdapterName(name);
       _addLog('适配器名称修改结果：$changed');
-      final BluetoothAdapterInfo adapterInfo = await _bluetooth
-          .getAdapterInfo();
+      final BluetoothAdapterInfo adapterInfo =
+          await _bluetooth.getAdapterInfo();
       setState(() => _adapterInfo = adapterInfo);
     });
   }
@@ -1086,29 +1101,20 @@ class _BluetoothTesterPageState extends State<BluetoothTesterPage> {
 
   Future<void> _startScan() async {
     await _guard('开始扫描', () async {
-      setState(() {
-        _scanResults.clear();
-        _scanning = true;
-      });
+      setState(() => _scanResults.clear());
       await _bluetooth.startScan(
         serviceUuids: _serviceFilters(),
         scanMode: _scanMode,
         timeout: _scanTimeout,
         allowDuplicates: _allowDuplicates,
       );
-      _scanTimer?.cancel();
-      _scanTimer = Timer(_scanTimeout, () {
-        if (mounted) {
-          setState(() => _scanning = false);
-        }
-      });
     });
   }
 
   Future<void> _loadConnectedDevices() async {
     await _guard('加载已连接设备', () async {
-      final List<BluetoothDevice> devices = await _bluetooth
-          .getConnectedDevices(serviceUuids: _serviceFilters());
+      final List<BluetoothDevice> devices =
+          await _bluetooth.getConnectedDevices(serviceUuids: _serviceFilters());
       setState(() => _connectedDevices = devices);
     });
   }
@@ -1147,8 +1153,6 @@ class _BluetoothTesterPageState extends State<BluetoothTesterPage> {
   Future<void> _stopScan() async {
     await _guard('停止扫描', () async {
       await _bluetooth.stopScan();
-      _scanTimer?.cancel();
-      setState(() => _scanning = false);
     });
   }
 
@@ -1162,8 +1166,8 @@ class _BluetoothTesterPageState extends State<BluetoothTesterPage> {
   Future<void> _connect(BluetoothDevice device) async {
     await _guard('连接 ${device.name ?? device.id}', () async {
       await _bluetooth.connect(device.id, timeout: const Duration(seconds: 15));
-      final BluetoothConnectionState state = await _bluetooth
-          .getConnectionState(device.id);
+      final BluetoothConnectionState state =
+          await _bluetooth.getConnectionState(device.id);
       setState(() {
         _activeDevice = device;
         _connectionState = state;
@@ -1187,8 +1191,8 @@ class _BluetoothTesterPageState extends State<BluetoothTesterPage> {
     final BluetoothDevice? device = _activeDevice;
     if (device == null) return;
     await _guard('读取连接状态', () async {
-      final BluetoothConnectionState state = await _bluetooth
-          .getConnectionState(device.id);
+      final BluetoothConnectionState state =
+          await _bluetooth.getConnectionState(device.id);
       setState(() => _connectionState = state);
     });
   }
@@ -1211,8 +1215,8 @@ class _BluetoothTesterPageState extends State<BluetoothTesterPage> {
     final BluetoothDevice? device = _activeDevice;
     if (device == null) return;
     await _guard('发现服务', () async {
-      final List<BluetoothGattService> services = await _bluetooth
-          .discoverServices(device.id);
+      final List<BluetoothGattService> services =
+          await _bluetooth.discoverServices(device.id);
       setState(() {
         _services = services;
         _selectedCharacteristic = null;
@@ -1417,26 +1421,18 @@ class _BluetoothTesterPageState extends State<BluetoothTesterPage> {
   Future<void> _startAdvertising() async {
     await _guard('开始广播', () async {
       await _bluetooth.startAdvertising(
+        // Legacy BLE advertising is limited to 31 bytes. Keep the
+        // connectable packet small enough for Android and put the adapter name
+        // in the scan response so browser pickers can display it.
         advertisementData: BluetoothAdvertisementData(
           localName: _adapterNameController.text.trim().isEmpty
               ? 'Flutter 蓝牙'
               : _adapterNameController.text.trim(),
           serviceUuids: <String>[_sampleServiceUuid],
-          includeDeviceName: true,
-          includeTxPowerLevel: true,
-          manufacturerData: <int, Uint8List>{
-            0xffff: Uint8List.fromList(<int>[0x46, 0x42]),
-          },
-          serviceData: <String, Uint8List>{
-            _sampleServiceUuid: Uint8List.fromList(<int>[0x01, 0x02]),
-          },
         ),
-        scanResponse: BluetoothAdvertisementData(
-          localName: 'Flutter 蓝牙测试',
-          serviceUuids: <String>[_sampleServiceUuid],
-          manufacturerData: <int, Uint8List>{
-            0xffff: Uint8List.fromList(<int>[0x54, 0x45, 0x53, 0x54]),
-          },
+        scanResponse: const BluetoothAdvertisementData(
+          localName: 'Flutter BLE',
+          includeDeviceName: true,
         ),
         settings: const BluetoothAdvertisingSettings(
           mode: BluetoothAdvertisingMode.lowLatency,
@@ -1667,6 +1663,17 @@ class _BluetoothTesterPageState extends State<BluetoothTesterPage> {
       BluetoothScanMode.ble => 'BLE',
       BluetoothScanMode.classic => '经典',
       BluetoothScanMode.dual => '双模式',
+    };
+  }
+
+  String _scanStopReasonLabel(BluetoothScanStopReason? reason) {
+    return switch (reason) {
+      BluetoothScanStopReason.completed => '已完成',
+      BluetoothScanStopReason.timeout => '超时',
+      BluetoothScanStopReason.cancelled => '已取消',
+      BluetoothScanStopReason.adapterOff => '适配器关闭',
+      BluetoothScanStopReason.error => '错误',
+      BluetoothScanStopReason.unknown || null => '未知',
     };
   }
 

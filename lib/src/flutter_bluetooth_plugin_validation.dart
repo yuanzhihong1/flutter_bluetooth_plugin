@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import '../flutter_bluetooth_plugin_models.dart';
 
 /// Shared validation for the public facade and the MethodChannel boundary.
@@ -6,6 +8,8 @@ import '../flutter_bluetooth_plugin_models.dart';
 /// intentionally accepted. Only values that are invalid on every platform are
 /// rejected here.
 abstract final class BluetoothArgumentValidator {
+  static const int maxGattAttributeValueLength = 512;
+
   /// Ensures that a required identifier contains a non-whitespace character.
   static void nonEmpty(String value, String parameterName) {
     if (value.trim().isEmpty) {
@@ -102,13 +106,15 @@ abstract final class BluetoothArgumentValidator {
   /// Validates the nested identifiers used to register a local GATT server.
   static void gattServices(List<BluetoothGattService> services) {
     final serviceUuids = <String>{};
+    final includedGraph = <String, List<String>>{};
     for (var serviceIndex = 0;
         serviceIndex < services.length;
         serviceIndex += 1) {
       final service = services[serviceIndex];
       final servicePath = 'services[$serviceIndex]';
-      nonEmpty(service.uuid, '$servicePath.uuid');
-      if (!serviceUuids.add(service.uuid.toLowerCase())) {
+      bluetoothUuid(service.uuid, '$servicePath.uuid');
+      final canonicalServiceUuid = canonicalBluetoothUuid(service.uuid);
+      if (!serviceUuids.add(canonicalServiceUuid)) {
         throw ArgumentError.value(
           service.uuid,
           '$servicePath.uuid',
@@ -119,6 +125,14 @@ abstract final class BluetoothArgumentValidator {
         service.includedServices,
         '$servicePath.includedServices',
       );
+      for (var includedIndex = 0;
+          includedIndex < service.includedServices.length;
+          includedIndex += 1) {
+        bluetoothUuid(
+          service.includedServices[includedIndex],
+          '$servicePath.includedServices[$includedIndex]',
+        );
+      }
       final characteristicUuids = <String>{};
       for (var characteristicIndex = 0;
           characteristicIndex < service.characteristics.length;
@@ -126,26 +140,29 @@ abstract final class BluetoothArgumentValidator {
         final characteristic = service.characteristics[characteristicIndex];
         final characteristicPath =
             '$servicePath.characteristics[$characteristicIndex]';
-        nonEmpty(characteristic.uuid, '$characteristicPath.uuid');
-        if (!characteristicUuids.add(characteristic.uuid.toLowerCase())) {
+        bluetoothUuid(characteristic.uuid, '$characteristicPath.uuid');
+        final canonicalCharacteristicUuid =
+            canonicalBluetoothUuid(characteristic.uuid);
+        if (!characteristicUuids.add(canonicalCharacteristicUuid)) {
           throw ArgumentError.value(
             characteristic.uuid,
             '$characteristicPath.uuid',
             'must be unique within service ${service.uuid}',
           );
         }
-        nonEmpty(
+        bluetoothUuid(
           characteristic.serviceUuid,
           '$characteristicPath.serviceUuid',
         );
-        if (characteristic.serviceUuid.toLowerCase() !=
-            service.uuid.toLowerCase()) {
+        if (canonicalBluetoothUuid(characteristic.serviceUuid) !=
+            canonicalServiceUuid) {
           throw ArgumentError.value(
             characteristic.serviceUuid,
             '$characteristicPath.serviceUuid',
             'must match parent service UUID ${service.uuid}',
           );
         }
+        gattAttributeValue(characteristic.value, '$characteristicPath.value');
         final descriptorUuids = <String>{};
         for (var descriptorIndex = 0;
             descriptorIndex < characteristic.descriptors.length;
@@ -153,8 +170,10 @@ abstract final class BluetoothArgumentValidator {
           final descriptor = characteristic.descriptors[descriptorIndex];
           final descriptorPath =
               '$characteristicPath.descriptors[$descriptorIndex]';
-          nonEmpty(descriptor.uuid, '$descriptorPath.uuid');
-          if (!descriptorUuids.add(descriptor.uuid.toLowerCase())) {
+          bluetoothUuid(descriptor.uuid, '$descriptorPath.uuid');
+          final canonicalDescriptorUuid =
+              canonicalBluetoothUuid(descriptor.uuid);
+          if (!descriptorUuids.add(canonicalDescriptorUuid)) {
             throw ArgumentError.value(
               descriptor.uuid,
               '$descriptorPath.uuid',
@@ -166,18 +185,150 @@ abstract final class BluetoothArgumentValidator {
             '$descriptorPath.characteristicUuid',
           );
           final descriptorCharacteristicUuid = descriptor.characteristicUuid;
-          if (descriptorCharacteristicUuid != null &&
-              descriptorCharacteristicUuid.toLowerCase() !=
-                  characteristic.uuid.toLowerCase()) {
-            throw ArgumentError.value(
+          if (descriptorCharacteristicUuid != null) {
+            bluetoothUuid(
               descriptorCharacteristicUuid,
               '$descriptorPath.characteristicUuid',
-              'must match parent characteristic UUID '
-                  '${characteristic.uuid}',
             );
+            if (canonicalBluetoothUuid(descriptorCharacteristicUuid) !=
+                canonicalCharacteristicUuid) {
+              throw ArgumentError.value(
+                descriptorCharacteristicUuid,
+                '$descriptorPath.characteristicUuid',
+                'must match parent characteristic UUID '
+                    '${characteristic.uuid}',
+              );
+            }
           }
+          gattAttributeValue(descriptor.value, '$descriptorPath.value');
         }
       }
+    }
+
+    for (var serviceIndex = 0;
+        serviceIndex < services.length;
+        serviceIndex += 1) {
+      final service = services[serviceIndex];
+      final servicePath = 'services[$serviceIndex]';
+      final serviceUuid = canonicalBluetoothUuid(service.uuid);
+      final includedUuids = <String>{};
+      for (var includedIndex = 0;
+          includedIndex < service.includedServices.length;
+          includedIndex += 1) {
+        final includedUuid = canonicalBluetoothUuid(
+          service.includedServices[includedIndex],
+          '$servicePath.includedServices[$includedIndex]',
+        );
+        if (includedUuid == serviceUuid) {
+          throw ArgumentError.value(
+            service.includedServices[includedIndex],
+            '$servicePath.includedServices[$includedIndex]',
+            'must not reference its parent service',
+          );
+        }
+        if (!serviceUuids.contains(includedUuid)) {
+          throw ArgumentError.value(
+            service.includedServices[includedIndex],
+            '$servicePath.includedServices[$includedIndex]',
+            'must reference another service in this GATT server',
+          );
+        }
+        if (!includedUuids.add(includedUuid)) {
+          throw ArgumentError.value(
+            service.includedServices[includedIndex],
+            '$servicePath.includedServices[$includedIndex]',
+            'must not be repeated within this service',
+          );
+        }
+      }
+      includedGraph[serviceUuid] = includedUuids.toList(growable: false);
+    }
+    _validateIncludedServiceCycles(includedGraph);
+  }
+
+  static void _validateIncludedServiceCycles(
+    Map<String, List<String>> graph,
+  ) {
+    final visiting = <String>{};
+    final visited = <String>{};
+
+    void visit(String uuid) {
+      if (visited.contains(uuid)) {
+        return;
+      }
+      if (!visiting.add(uuid)) {
+        throw ArgumentError.value(
+          uuid,
+          'includedServices',
+          'must not contain a dependency cycle',
+        );
+      }
+      for (final includedUuid in graph[uuid] ?? const <String>[]) {
+        visit(includedUuid);
+      }
+      visiting.remove(uuid);
+      visited.add(uuid);
+    }
+
+    for (final uuid in graph.keys) {
+      visit(uuid);
+    }
+  }
+
+  /// Validates the 4-, 8-, or 128-bit UUID forms accepted by all native
+  /// Bluetooth implementations.
+  static void bluetoothUuid(String value, String parameterName) {
+    nonEmpty(value, parameterName);
+    canonicalBluetoothUuid(value, parameterName);
+  }
+
+  /// Returns the canonical lowercase 128-bit representation used for
+  /// duplicate and parent/child comparisons.
+  static String canonicalBluetoothUuid(
+    String value, [
+    String parameterName = 'uuid',
+  ]) {
+    nonEmpty(value, parameterName);
+    final normalized = value.trim();
+    final compact = normalized.replaceAll('-', '');
+    final isHex = RegExp(r'^[0-9a-fA-F]+$').hasMatch(compact);
+    final isValid = isHex &&
+        ((compact.length == 4 && normalized == compact) ||
+            (compact.length == 8 && normalized == compact) ||
+            (compact.length == 32 &&
+                (normalized == compact ||
+                    RegExp(
+                      r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$',
+                    ).hasMatch(normalized))));
+    if (!isValid) {
+      throw ArgumentError.value(
+        value,
+        parameterName,
+        'must be a 4-, 8-, or 128-bit hexadecimal Bluetooth UUID',
+      );
+    }
+    if (compact.length == 4 || compact.length == 8) {
+      return '${compact.padLeft(8, '0').toLowerCase()}'
+          '-0000-1000-8000-00805f9b34fb';
+    }
+    if (compact.length == 32) {
+      final lower = compact.toLowerCase();
+      return '${lower.substring(0, 8)}-${lower.substring(8, 12)}-'
+          '${lower.substring(12, 16)}-${lower.substring(16, 20)}-'
+          '${lower.substring(20)}';
+    }
+    return normalized.toLowerCase();
+  }
+
+  /// Validates the maximum ATT attribute value accepted by GATT servers.
+  static void gattAttributeValue(Uint8List value, String parameterName) {
+    if (value.length > maxGattAttributeValueLength) {
+      throw RangeError.range(
+        value.length,
+        0,
+        maxGattAttributeValueLength,
+        '$parameterName.length',
+      );
     }
   }
 }

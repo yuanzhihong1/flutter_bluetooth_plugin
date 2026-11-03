@@ -1,6 +1,6 @@
 # flutter_bluetooth_plugin
 
-[English](README.md)
+[English](https://github.com/yuanzhihong1/flutter_bluetooth_plugin/blob/main/README.md)
 
 一个面向 Android、iOS、macOS、Linux、Windows 和 Web 的 Flutter 蓝牙插件。它把产品里最常见、最容易踩坑的蓝牙能力收敛到一套 Dart API：适配器状态、权限、BLE 扫描、GATT Client、本地 GATT Server/外设模式、BLE 广播、通知、RSSI、MTU、PHY、绑定、Android Classic RFCOMM、Linux BlueZ、Windows WinRT 以及浏览器 Web Bluetooth。
 
@@ -13,6 +13,7 @@
 - [适合做什么](#适合做什么)
 - [平台能力地图](#平台能力地图)
 - [安装](#安装)
+- [API 文档](https://pub.dev/documentation/flutter_bluetooth_plugin/latest/)
 - [平台配置](#平台配置)
 - [快速开始：先扫到设备](#快速开始先扫到设备)
 - [常用场景示例](#常用场景示例)
@@ -21,6 +22,7 @@
 - [平台差异说明](#平台差异说明)
 - [常见问题排查](#常见问题排查)
 - [示例 App](#示例-app)
+- [参与贡献](#参与贡献)
 - [开源协议](#开源协议)
 
 ## 适合做什么
@@ -64,11 +66,14 @@
 
 ```yaml
 dependencies:
-  flutter_bluetooth_plugin: ^3.0.0
+  flutter_bluetooth_plugin: ^4.0.0
 ```
 
-3.x 保持 2.x 的包约束不变：Dart 3.4 或更高版本、Flutter 3.3 或更高版本。
-由于 Flutter 自带 Dart SDK，Flutter 3.22 是首个包含 Dart 3.4 的稳定版本。
+4.x 要求 Dart 3.4 或更高版本、Flutter 3.22 或更高版本。Flutter 3.22 是首个内置 Dart 3.4 的稳定版本。
+
+完整的公开方法、模型与枚举说明见 [pub.dev API 文档](https://pub.dev/documentation/flutter_bluetooth_plugin/latest/)。
+各端原生 API 映射与本机 SDK 审计记录见
+[`doc/native_api_audit.md`](https://github.com/yuanzhihong1/flutter_bluetooth_plugin/blob/main/doc/native_api_audit.md)。
 
 导入公共 API：
 
@@ -93,8 +98,14 @@ final bluetooth = FlutterBluetoothPlugin();
 插件 manifest 会向宿主 App 合并常用蓝牙权限和 feature：
 
 - Android 12+ 使用运行时权限：`BLUETOOTH_SCAN`、`BLUETOOTH_CONNECT`、`BLUETOOTH_ADVERTISE`。
+- 插件为 `BLUETOOTH_SCAN` 声明了 `android:usesPermissionFlags="neverForLocation"`，避免 BLE 扫描结果被当作定位访问而被系统过滤。若宿主 App 需要根据扫描结果推导实际位置，必须覆盖该清单标记并申请定位权限。
 - Android 6-11 的 BLE 扫描结果通常需要定位权限，例如 `ACCESS_FINE_LOCATION`。
 - Android 11 及以下还会使用 `BLUETOOTH`、`BLUETOOTH_ADMIN`。
+
+`requestPermissions()` 只请求当前 Android 版本实际适用的运行时权限，并记录历史请求状态，
+因此 `checkPermissions()` 可以区分 `notDetermined`、`denied` 和 `permanentlyDenied`。
+如果所有适用权限都已授权，则直接返回当前状态，不重复弹窗。蓝牙权限被永久拒绝时，
+`openBluetoothSettings()` 会打开当前 App 的设置页，便于用户恢复授权。
 
 推荐流程：
 
@@ -121,7 +132,8 @@ if (state != BluetoothAdapterState.poweredOn) {
 
 注意：
 
-- `requestPermissions()` 会初始化 CoreBluetooth，从而触发系统授权流程。
+- `requestPermissions()` 会初始化 CoreBluetooth、触发系统授权流程，并等待
+  `CBManager.authorization` 离开 `notDetermined`（带兜底超时）。
 - iOS 不允许 App 直接打开蓝牙，只能引导用户去系统设置。
 - iOS 不向第三方 App 开放 Classic Bluetooth RFCOMM。
 
@@ -182,9 +194,17 @@ if (adapterState != BluetoothAdapterState.poweredOn) {
   if (!opened) await bluetooth.openBluetoothSettings();
 }
 
-final scanSub = bluetooth.scanResults.listen((result) {
-  final name = result.device.name ?? result.localName ?? 'Unnamed';
-  print('$name ${result.device.id} RSSI=${result.rssi}');
+final scanSub = bluetooth.scanEvents.listen((event) {
+  if (event is BluetoothScanResultEvent) {
+    final result = event.result;
+    final name = result.device.name ?? result.localName ?? 'Unnamed';
+    print('$name ${result.device.id} RSSI=${result.rssi}');
+  } else if (event is BluetoothScanStateEvent &&
+      event.state == BluetoothScanState.stopped) {
+    print('扫描结束：${event.reason}');
+  } else if (event is BluetoothScanErrorEvent) {
+    print('扫描失败：${event.error.message ?? event.error.code}');
+  }
 });
 
 await bluetooth.startScan(
@@ -418,8 +438,10 @@ await bluetooth.writeClassic(macAddress, Uint8List.fromList(<int>[1, 2, 3]));
 | API | 用途 | 平台差异 |
 | --- | --- | --- |
 | `startScan(serviceUuids, timeout, allowDuplicates, scanMode)` | 开始 BLE 扫描、Classic discovery 或 Web 设备选择。 | `serviceUuids` 为空表示不按 BLE 服务过滤，适合首次验证。 |
-| `stopScan()` | 停止扫描/发现。 | Web 不能主动关闭浏览器原生选择器，只会清理本地状态。 |
+| `stopScan()` | 停止扫描/发现。 | Web 不能主动关闭浏览器原生选择器，但会把本地会话标记为取消，并抑制旧选择器结果。 |
+| `scanEvents` | 监听统一 `BluetoothScanEvent`。 | 在一个流里保留 `scanState`、`scanResult`、`scanError` 的事件顺序。 |
 | `scanResults` | 监听 `BluetoothScanResult`。 | 建议先订阅再调用 `startScan()`，避免漏掉早期结果。 |
+| `scanStateChanges` | 监听 `BluetoothScanStateEvent`。 | 用它驱动扫描 loading 状态，并区分 `completed`、`timeout`、`cancelled`、`adapterOff`、`error`。 |
 | `scanErrors` | 监听异步 `BluetoothScanError`。 | Android/Windows 可能在 `startScan()` 返回后才报告失败。 |
 | `getBondedDevices()` | 获取已绑定/已配对设备。 | Android/Linux 最完整；Apple 无公开配对列表。 |
 | `getConnectedDevices(serviceUuids)` | 获取已连接设备。 | iOS/macOS/Web 建议传目标服务 UUID。 |
@@ -449,7 +471,7 @@ await bluetooth.writeClassic(macAddress, Uint8List.fromList(<int>[1, 2, 3]));
 | --- | --- | --- |
 | `readRssi(deviceId)` | 读取信号强度。 | Android/iOS/macOS 需要连接；Linux/Windows 返回缓存广播 RSSI；Web 不支持。 |
 | `rssiUpdates` | 监听 `BluetoothRssiEvent`。 | Web 为空流。 |
-| `requestMtu(deviceId, mtu)` | 请求或读取 MTU/写入长度。 | Android 协商 MTU；iOS/macOS 返回最大写入长度；其它返回 `0`。 |
+| `requestMtu(deviceId, mtu)` | 请求或读取 MTU/写入长度。 | `mtu` 必须在 23-517 之间；Android 协商 MTU，iOS/macOS 返回最大写入长度，其它返回 `0`。 |
 | `getMaximumWriteLength(deviceId, withoutResponse)` | 获取当前最大可写 payload。 | Android 按已知 MTU 计算；iOS/macOS 走原生最大写入长度；其它返回 `0`。 |
 | `mtuUpdates` | 监听 MTU/写入长度变化。 | Android 协商完成后推送；iOS/macOS 推送当前写入长度。 |
 | `setPreferredPhy(deviceId, txPhy, rxPhy, phyOptions)` | 请求 BLE PHY。 | 仅 Android 8+ 支持。 |
@@ -465,14 +487,14 @@ await bluetooth.writeClassic(macAddress, Uint8List.fromList(<int>[1, 2, 3]));
 | API | 用途 | 平台差异 |
 | --- | --- | --- |
 | `isPeripheralModeSupported()` | 判断是否支持本地外设/广播能力。 | Android/iOS/macOS 可能支持；Linux/Windows/Web 返回 `false`。 |
-| `setGattServerServices(services)` | 注册本地 GATT 服务。 | Android/iOS/macOS 支持。 |
+| `setGattServerServices(services)` | 注册本地 GATT 服务。 | 仅 Android/iOS/macOS；UUID 必须是合法的 4/8/128 位形式，属性值上限 512 字节，`includedServices` 会按 UUID 建立引用。Android 会为带 `notify`/`indicate` 的属性自动补齐 CCCD（`0x2902`）。Apple 上 `0x2901` 按 UTF-8 文本处理，`0x2904` 保留原始字节，`0x2900`/`0x2902`/`0x2903` 由 CoreBluetooth 自动创建。 |
 | `clearGattServerServices()` | 清空本地 GATT 服务。 | 不支持平台为空操作。 |
 | `startAdvertising(advertisementData, scanResponse, settings)` | 开始 BLE 广播。 | Android 支持字段最完整；iOS/macOS 主要使用 localName 和 serviceUuids。 |
 | `stopAdvertising()` | 停止 BLE 广播。 | 不支持平台为空操作。 |
 | `advertisingStateChanges` | 监听广播启动、停止或错误。 | Android 可带错误码。 |
 | `updateLocalCharacteristicValue(...)` | 更新本地特征缓存值。 | 读响应或主动通知前可调用。 |
 | `notifyGattServerCharacteristic(..., confirm)` | 从本地 GATT Server 发送通知/指示。 | Android 可指定设备和 indication 确认；iOS/macOS 发给已订阅中心设备。 |
-| `gattServerEvents` | 监听本地服务端事件。 | Android/iOS/macOS 产生读写、订阅等事件。 |
+| `gattServerEvents` | 监听本地服务端事件。 | Android/iOS/macOS 产生读写、订阅等事件。由于 `CBPeripheralManager` 没有中心连接回调，Apple 在订阅前无法报告中心连接状态。 |
 
 ### Android Classic RFCOMM
 
@@ -493,9 +515,15 @@ await bluetooth.writeClassic(macAddress, Uint8List.fromList(<int>[1, 2, 3]));
 - `BluetoothAdapterState`：`unknown`、`unsupported`、`unauthorized`、`poweredOff`、`poweredOn`、`resetting`、`turningOn`、`turningOff`。
 - `BluetoothPermissionStatus`：`unknown`、`notDetermined`、`granted`、`denied`、`restricted`、`permanentlyDenied`、`notApplicable`。
 - `BluetoothScanMode`：`ble`、`classic`、`dual`。
+- `BluetoothScanEventType`：`state`、`result`、`error`。
+- `BluetoothScanState`：`started`、`stopped`。
+- `BluetoothScanStopReason`：`unknown`、`completed`、`timeout`、`cancelled`、`adapterOff`、`error`。
 - `BluetoothDeviceType`：`unknown`、`ble`、`classic`、`dual`。
 - `BluetoothConnectionState`：`disconnected`、`connecting`、`connected`、`disconnecting`、`unknown`。
 - `BluetoothBondState`：`none`、`bonding`、`bonded`、`unknown`。
+- `BluetoothGattServerEventType`：`unknown`、`serviceAdded`、`connectionState`、
+  `characteristicRead`、`characteristicWrite`、`descriptorRead`、`descriptorWrite`、
+  `subscribed`、`unsubscribed`、`notificationSent`。
 - `BluetoothWriteType`：`withResponse`、`withoutResponse`。
 - `BluetoothConnectionPriority`：`balanced`、`high`、`lowPower`。
 - `BluetoothAdvertisingMode`：`lowPower`、`balanced`、`lowLatency`。
@@ -513,8 +541,15 @@ await bluetooth.writeClassic(macAddress, Uint8List.fromList(<int>[1, 2, 3]));
 - `BluetoothAdvertisementData`：本地名称、是否包含设备名、是否包含发射功率、服务 UUID、厂商数据、服务数据。
 - `BluetoothAdvertisingSettings`：广播模式、发射功率、是否可连接、广播超时。
 
-### 事件模型
+所有特征、描述符、本地 GATT、广播和 Classic 字节数据统一使用 `Uint8List`。
+模型解码和 MethodChannel 响应会拒绝普通 `List<int>`。
 
+### 事件与错误模型
+
+- `BluetoothScanEvent`
+- `BluetoothScanResultEvent`
+- `BluetoothScanErrorEvent`
+- `BluetoothScanStateEvent`
 - `BluetoothConnectionStateEvent`
 - `BluetoothScanError`
 - `BluetoothCharacteristicValueEvent`
@@ -547,7 +582,7 @@ Android 是当前能力最完整的平台：BLE Central、BLE Peripheral、本�
 
 ### iOS 与 macOS
 
-Apple 平台支持 BLE Central 和 CoreBluetooth Peripheral，但不开放 Classic Bluetooth RFCOMM。App 不能直接开启蓝牙。查询已连接设备时，建议传入目标 Service UUID。外设广播主要使用 localName 和 serviceUuids；Android 专属的广播厂商数据等字段会被忽略。
+Apple 平台支持 BLE Central 和 CoreBluetooth Peripheral，但不开放 Classic Bluetooth RFCOMM。App 不能直接开启蓝牙。查询已连接设备时，建议传入目标 Service UUID。外设广播主要使用 localName 和 serviceUuids；Android 专属的广播厂商数据等字段会被忽略。GATT 操作会在外设已断开，或特征不支持目标 read/write/notify/indicate 属性时尽早失败。
 
 ### Linux
 
@@ -559,7 +594,7 @@ Windows 后端使用 WinRT BLE API。当前支持 BLE 广播扫描、GATT Client
 
 ### Web
 
-Web 后端封装 Web Bluetooth。它不能被动扫描；`startScan()` 会打开浏览器设备选择器，并把用户选中的一个设备作为扫描结果返回。浏览器决定哪些设备可见、哪些服务可授权；GATT 访问受选择器授权范围限制。
+Web 后端封装 Web Bluetooth。它不能被动扫描；`startScan()` 会打开浏览器设备选择器，并把用户选中的一个设备作为扫描结果返回。浏览器决定哪些设备可见、哪些服务可授权；GATT 访问受选择器授权范围限制。请在用户手势中直接调用，后端会在任何异步 availability 检查前进入 `requestDevice()`，避免丢失 transient user activation。多个 service UUID 会转换成独立的 OR filter，与 Android/Apple 的扫描语义一致。Web 会忽略 `timeout` 和 `allowDuplicates`：浏览器选择器不能由网页取消，插件会让本地会话持续到用户选择或取消，否则超时后选中的设备会被错误丢弃。Web 后端还会把 `180D` 这类 Bluetooth UUID alias 规范化为完整 UUID，用于服务缓存和 GATT 查找。
 
 ## 常见问题排查
 
@@ -611,6 +646,11 @@ flutter run
 
 Web Bluetooth 请使用 HTTPS 或 localhost，并从 App 内按钮触发扫描，让浏览器打开设备选择器。
 
+## 参与贡献
+
+Git 跟踪规则、文档要求和本地校验命令见
+[贡献指南](https://github.com/yuanzhihong1/flutter_bluetooth_plugin/blob/main/CONTRIBUTING.md)。
+
 ## 开源协议
 
-本项目基于 [MIT License](LICENSE) 开源。
+本项目基于 [MIT License](https://github.com/yuanzhihong1/flutter_bluetooth_plugin/blob/main/LICENSE) 开源。

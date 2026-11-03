@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:flutter_bluetooth_plugin/flutter_bluetooth_plugin.dart';
 import 'package:flutter_bluetooth_plugin/flutter_bluetooth_plugin_method_channel.dart';
 import 'package:flutter_bluetooth_plugin/flutter_bluetooth_plugin_platform_interface.dart';
@@ -13,6 +15,11 @@ class MockFlutterBluetoothPluginPlatform
   @override
   Stream<BluetoothAdapterState> get adapterStateChanges =>
       Stream<BluetoothAdapterState>.value(BluetoothAdapterState.poweredOn);
+
+  @override
+  Stream<BluetoothScanEvent> get scanEvents => Stream<BluetoothScanEvent>.value(
+        const BluetoothScanStateEvent(state: BluetoothScanState.started),
+      );
 
   @override
   Future<void> setCharacteristicNotificationsEnabled({
@@ -57,6 +64,10 @@ void main() {
       await flutterBluetoothPlugin.adapterStateChanges.first,
       BluetoothAdapterState.poweredOn,
     );
+    expect(
+      await flutterBluetoothPlugin.scanEvents.first,
+      isA<BluetoothScanStateEvent>(),
+    );
     await flutterBluetoothPlugin.setCharacteristicNotificationsEnabled(
       deviceId: 'device-1',
       serviceUuid: 'service',
@@ -79,6 +90,15 @@ void main() {
     );
     expect(
       () => flutterBluetoothPlugin.requestMtu('device-1', 518),
+      throwsRangeError,
+    );
+    expect(
+      () => flutterBluetoothPlugin.writeCharacteristic(
+        deviceId: 'device-1',
+        serviceUuid: 'service',
+        characteristicUuid: 'characteristic',
+        value: Uint8List(513),
+      ),
       throwsRangeError,
     );
   });
@@ -172,6 +192,75 @@ void main() {
                   BluetoothGattDescriptor(uuid: 'DESCRIPTOR-A'),
                 ],
               ),
+            ],
+          ),
+        ],
+      ),
+      throwsArgumentError,
+    );
+
+    expect(
+      () => flutterBluetoothPlugin.setGattServerServices(
+        const <BluetoothGattService>[
+          BluetoothGattService(uuid: '180D'),
+          BluetoothGattService(
+            uuid: '0000180d-0000-1000-8000-00805f9b34fb',
+          ),
+        ],
+      ),
+      throwsArgumentError,
+    );
+  });
+
+  test('local GATT UUIDs and ATT values are validated before native calls', () {
+    const flutterBluetoothPlugin = FlutterBluetoothPlugin();
+
+    expect(
+      () => flutterBluetoothPlugin.setGattServerServices(
+        const <BluetoothGattService>[
+          BluetoothGattService(uuid: 'not-a-uuid'),
+        ],
+      ),
+      throwsArgumentError,
+    );
+    expect(
+      () => flutterBluetoothPlugin.setGattServerServices(
+        const <BluetoothGattService>[
+          BluetoothGattService(uuid: '18-0D'),
+        ],
+      ),
+      throwsArgumentError,
+    );
+    expect(
+      () => flutterBluetoothPlugin.setGattServerServices(
+        <BluetoothGattService>[
+          BluetoothGattService(
+            uuid: '0000fff0-0000-1000-8000-00805f9b34fb',
+            characteristics: <BluetoothGattCharacteristic>[
+              BluetoothGattCharacteristic(
+                uuid: '0000fff1-0000-1000-8000-00805f9b34fb',
+                serviceUuid: '0000fff0-0000-1000-8000-00805f9b34fb',
+                value: Uint8List(513),
+              ),
+            ],
+          ),
+        ],
+      ),
+      throwsRangeError,
+    );
+    expect(
+      () => flutterBluetoothPlugin.setGattServerServices(
+        const <BluetoothGattService>[
+          BluetoothGattService(
+            uuid: '0000fff0-0000-1000-8000-00805f9b34fb',
+            includedServices: <String>[
+              '0000fff2-0000-1000-8000-00805f9b34fb',
+            ],
+          ),
+          BluetoothGattService(
+            uuid: '0000fff2-0000-1000-8000-00805f9b34fb',
+            includedServices: <String>[
+              '0000fff0-0000-1000-8000-00805f9b34fb',
             ],
           ),
         ],

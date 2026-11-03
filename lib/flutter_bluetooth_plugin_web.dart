@@ -31,27 +31,36 @@ extension type _RequestDeviceOptions._(JSObject _) implements JSObject {
 extension type _WebBluetooth._(JSObject _)
     implements web.EventTarget, JSObject {
   external JSPromise<JSBoolean> getAvailability();
+
   external JSPromise<_WebBluetoothDevice> requestDevice(
     _RequestDeviceOptions options,
   );
+
   external JSPromise<JSArray<_WebBluetoothDevice>> getDevices();
 }
 
 extension type _WebBluetoothDevice._(JSObject _)
     implements web.EventTarget, JSObject {
   external String get id;
+
   external String? get name;
+
   external _WebBluetoothRemoteGATTServer? get gatt;
 }
 
 extension type _WebBluetoothRemoteGATTServer._(JSObject _) implements JSObject {
   external bool get connected;
+
   external _WebBluetoothDevice get device;
+
   external JSPromise<_WebBluetoothRemoteGATTServer> connect();
+
   external void disconnect();
+
   external JSPromise<_WebBluetoothRemoteGATTService> getPrimaryService(
     String service,
   );
+
   external JSPromise<JSArray<_WebBluetoothRemoteGATTService>>
       getPrimaryServices([
     String service,
@@ -61,11 +70,15 @@ extension type _WebBluetoothRemoteGATTServer._(JSObject _) implements JSObject {
 extension type _WebBluetoothRemoteGATTService._(JSObject _)
     implements JSObject {
   external String get uuid;
+
   external bool get isPrimary;
+
   external _WebBluetoothDevice get device;
+
   external JSPromise<_WebBluetoothRemoteGATTCharacteristic> getCharacteristic(
     String characteristic,
   );
+
   external JSPromise<JSArray<_WebBluetoothRemoteGATTCharacteristic>>
       getCharacteristics([
     String characteristic,
@@ -75,32 +88,51 @@ extension type _WebBluetoothRemoteGATTService._(JSObject _)
 extension type _WebBluetoothCharacteristicProperties._(JSObject _)
     implements JSObject {
   external bool get broadcast;
+
   external bool get read;
+
   external bool get writeWithoutResponse;
+
   external bool get write;
+
   external bool get notify;
+
   external bool get indicate;
+
   external bool get authenticatedSignedWrites;
+
   external bool get reliableWrite;
+
   external bool get writableAuxiliaries;
 }
 
 extension type _WebBluetoothRemoteGATTCharacteristic._(JSObject _)
     implements web.EventTarget, JSObject {
   external String get uuid;
+
   external _WebBluetoothRemoteGATTService get service;
+
   external _WebBluetoothCharacteristicProperties get properties;
+
   external JSDataView? get value;
+
   external JSPromise<JSDataView> readValue();
+
   external JSPromise<JSAny?> writeValue(JSAny value);
+
   external JSPromise<JSAny?> writeValueWithResponse(JSAny value);
+
   external JSPromise<JSAny?> writeValueWithoutResponse(JSAny value);
+
   external JSPromise<_WebBluetoothRemoteGATTCharacteristic>
       startNotifications();
+
   external JSPromise<_WebBluetoothRemoteGATTCharacteristic> stopNotifications();
+
   external JSPromise<_WebBluetoothRemoteGATTDescriptor> getDescriptor(
     String descriptor,
   );
+
   external JSPromise<JSArray<_WebBluetoothRemoteGATTDescriptor>>
       getDescriptors([
     String descriptor,
@@ -110,9 +142,13 @@ extension type _WebBluetoothRemoteGATTCharacteristic._(JSObject _)
 extension type _WebBluetoothRemoteGATTDescriptor._(JSObject _)
     implements JSObject {
   external String get uuid;
+
   external _WebBluetoothRemoteGATTCharacteristic get characteristic;
+
   external JSDataView? get value;
+
   external JSPromise<JSDataView> readValue();
+
   external JSPromise<JSAny?> writeValue(JSAny value);
 }
 
@@ -134,6 +170,10 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
       StreamController<BluetoothAdapterState>.broadcast();
   final StreamController<BluetoothScanResult> _scanResultsController =
       StreamController<BluetoothScanResult>.broadcast();
+  final StreamController<BluetoothScanEvent> _scanEventsController =
+      StreamController<BluetoothScanEvent>.broadcast();
+  final StreamController<BluetoothScanStateEvent> _scanStateController =
+      StreamController<BluetoothScanStateEvent>.broadcast();
   final StreamController<BluetoothConnectionStateEvent>
       _connectionStateController =
       StreamController<BluetoothConnectionStateEvent>.broadcast();
@@ -165,6 +205,8 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
 
   web.EventListener? _availabilityListener;
   bool _isSelectingDevice = false;
+  bool _chooserInFlight = false;
+  int _scanSessionId = 0;
 
   /// 注册 Web 平台实现。
   ///
@@ -299,40 +341,70 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
       throw UnsupportedError('Web Bluetooth supports BLE devices only.');
     }
 
+    // Web Bluetooth requires transient user activation for requestDevice().
+    // Do not await any availability check before entering the chooser or the
+    // browser may reject an otherwise valid user gesture.
     final bluetooth = _requireBluetooth();
-    final state = await getAdapterState();
-    if (state == BluetoothAdapterState.poweredOff) {
-      throw StateError(
-          'Bluetooth is not available or powered on in the browser.');
+    if (_chooserInFlight) {
+      throw StateError('A Web Bluetooth device chooser is already open.');
     }
 
+    final requestedServiceUuids =
+        serviceUuids.map(_normalizeBluetoothUuid).toList(growable: false);
+    final sessionId = ++_scanSessionId;
     _isSelectingDevice = true;
+    _sendScanState(BluetoothScanState.started);
+
+    // requestDevice() is browser-owned and cannot be cancelled. A local timer
+    // would end the plugin session while the chooser is still open, causing a
+    // later user selection to be discarded because the session id is stale.
+    // Keep the session alive until the chooser resolves; `timeout` is ignored.
+    _chooserInFlight = true;
     try {
       final device = await bluetooth
-          .requestDevice(_requestDeviceOptions(serviceUuids))
+          .requestDevice(_requestDeviceOptions(requestedServiceUuids))
           .toDart;
+      if (!_isCurrentScanSession(sessionId)) {
+        return;
+      }
       _rememberDevice(device);
-      _scanResultsController.add(
-        BluetoothScanResult(
-          device: _deviceFromWeb(device),
-          rssi: 0,
-          localName: device.name,
-          // The chooser filter is not proof that the UUID was advertised.
-          // Web Bluetooth does not expose the selected advertisement payload.
-          serviceUuids: const <String>[],
-          raw: <String, dynamic>{
-            'platform': 'web',
-            'chooserResult': true,
-            'requestedServiceUuids': serviceUuids,
-            'allowDuplicatesIgnored': true,
-            'allowDuplicatesRequested': allowDuplicates,
-            'timeoutIgnored': timeout != null,
-            'scanMode': scanMode.name,
-          },
-        ),
+      final result = BluetoothScanResult(
+        device: _deviceFromWeb(device),
+        rssi: 0,
+        localName: device.name,
+        // The chooser filter is not proof that the UUID was advertised.
+        // Web Bluetooth does not expose the selected advertisement payload.
+        serviceUuids: const <String>[],
+        raw: <String, dynamic>{
+          'platform': 'web',
+          'chooserResult': true,
+          'requestedServiceUuids': requestedServiceUuids,
+          'originalServiceUuids': serviceUuids,
+          'allowDuplicatesIgnored': true,
+          'allowDuplicatesRequested': allowDuplicates,
+          'timeoutIgnored': timeout != null,
+          'scanMode': scanMode.name,
+        },
       );
+      _scanResultsController.add(result);
+      _scanEventsController.add(BluetoothScanResultEvent(result: result));
+      _finishScan(sessionId, reason: BluetoothScanStopReason.completed);
+    } catch (error) {
+      if (!_isCurrentScanSession(sessionId)) {
+        return;
+      }
+      final message = error.toString();
+      final cancelled = _isChooserCancellation(message);
+      _finishScan(
+        sessionId,
+        reason: cancelled
+            ? BluetoothScanStopReason.cancelled
+            : BluetoothScanStopReason.error,
+        message: message,
+      );
+      rethrow;
     } finally {
-      _isSelectingDevice = false;
+      _chooserInFlight = false;
     }
   }
 
@@ -341,7 +413,7 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
   /// Web 设备选择器无法由网页主动关闭；本方法仅清理本地 selecting 标记。
   @override
   Future<void> stopScan() async {
-    _isSelectingDevice = false;
+    _finishScan(_scanSessionId, reason: BluetoothScanStopReason.cancelled);
   }
 
   /// 实现 [FlutterBluetoothPluginPlatform.scanResults]。
@@ -349,6 +421,20 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
   /// Web 端每次 [startScan] 成功只产生一条用户选择的设备结果。
   @override
   Stream<BluetoothScanResult> get scanResults => _scanResultsController.stream;
+
+  /// 实现 [FlutterBluetoothPluginPlatform.scanEvents]。
+  ///
+  /// Web 端统一发送设备选择器开始、选择结果和本地结束状态。
+  @override
+  Stream<BluetoothScanEvent> get scanEvents => _scanEventsController.stream;
+
+  /// 实现 [FlutterBluetoothPluginPlatform.scanStateChanges]。
+  ///
+  /// Web 端描述浏览器设备选择器的本地生命周期。
+  @override
+  Stream<BluetoothScanStateEvent> get scanStateChanges {
+    return _scanStateController.stream;
+  }
 
   /// 实现 [FlutterBluetoothPluginPlatform.getBondedDevices]。
   ///
@@ -441,6 +527,9 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
   Future<void> disconnect(String deviceId) async {
     final device = _knownDevices[deviceId];
     final gatt = device?.gatt ?? _gattServers[deviceId];
+    if (device == null && gatt == null) {
+      return;
+    }
     _removeNotificationSubscriptions(deviceId);
     gatt?.disconnect();
     _gattServers.remove(deviceId);
@@ -501,8 +590,8 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
     _characteristicValueEventsController.add(
       BluetoothCharacteristicValueEvent(
         deviceId: deviceId,
-        serviceUuid: serviceUuid,
-        characteristicUuid: characteristicUuid,
+        serviceUuid: characteristic.service.uuid,
+        characteristicUuid: characteristic.uuid,
         value: bytes,
       ),
     );
@@ -575,8 +664,8 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
       _characteristicValueEventsController.add(
         BluetoothCharacteristicValueEvent(
           deviceId: deviceId,
-          serviceUuid: serviceUuid,
-          characteristicUuid: characteristicUuid,
+          serviceUuid: characteristic.service.uuid,
+          characteristicUuid: characteristic.uuid,
           value: bytes,
         ),
       );
@@ -628,9 +717,9 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
     _descriptorValueEventsController.add(
       BluetoothDescriptorValueEvent(
         deviceId: deviceId,
-        serviceUuid: serviceUuid,
-        characteristicUuid: characteristicUuid,
-        descriptorUuid: descriptorUuid,
+        serviceUuid: descriptor.characteristic.service.uuid,
+        characteristicUuid: descriptor.characteristic.uuid,
+        descriptorUuid: descriptor.uuid,
         value: bytes,
       ),
     );
@@ -658,9 +747,9 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
     _descriptorValueEventsController.add(
       BluetoothDescriptorValueEvent(
         deviceId: deviceId,
-        serviceUuid: serviceUuid,
-        characteristicUuid: characteristicUuid,
-        descriptorUuid: descriptorUuid,
+        serviceUuid: descriptor.characteristic.service.uuid,
+        characteristicUuid: descriptor.characteristic.uuid,
+        descriptorUuid: descriptor.uuid,
         value: value,
       ),
     );
@@ -973,11 +1062,18 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
       if (value == null) {
         return;
       }
+      final available = value.toDart;
       _adapterStateController.add(
-        value.toDart
+        available
             ? BluetoothAdapterState.poweredOn
             : BluetoothAdapterState.poweredOff,
       );
+      if (!available && _isSelectingDevice) {
+        _finishScan(
+          _scanSessionId,
+          reason: BluetoothScanStopReason.adapterOff,
+        );
+      }
     }).toJS;
     bluetooth.addEventListener('availabilitychanged', listener);
     _availabilityListener = listener;
@@ -989,15 +1085,26 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
     }
     final services = _uuidArray(serviceUuids);
     return _RequestDeviceOptions(
-      filters: <_BluetoothDeviceFilter>[
-        _BluetoothDeviceFilter(services: services),
-      ].toJS,
+      // Web Bluetooth ANDs services within one filter and ORs filters.
+      // Android, iOS, and macOS treat the requested UUIDs as alternatives.
+      filters: serviceUuids
+          .map(
+            (uuid) => _BluetoothDeviceFilter(
+              services: <JSString>[_normalizeBluetoothUuid(uuid).toJS].toJS,
+            ),
+          )
+          .toList(growable: false)
+          .toJS,
       optionalServices: services,
     );
   }
 
   JSArray<JSString> _uuidArray(List<String> uuids) {
-    return uuids.map((uuid) => uuid.toJS).toList(growable: false).toJS;
+    return uuids
+        .map(_normalizeBluetoothUuid)
+        .map((uuid) => uuid.toJS)
+        .toList(growable: false)
+        .toJS;
   }
 
   Future<List<_WebBluetoothDevice>> _authorizedDevices() async {
@@ -1090,7 +1197,9 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
     }
     for (final serviceUuid in serviceUuids) {
       try {
-        await gatt.getPrimaryService(serviceUuid).toDart;
+        await gatt
+            .getPrimaryService(_normalizeBluetoothUuid(serviceUuid))
+            .toDart;
         return true;
       } catch (_) {
         // Continue checking other service UUIDs.
@@ -1113,7 +1222,9 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
     }
 
     final server = await _connectedServer(deviceId);
-    final service = await server.getPrimaryService(serviceUuid).toDart;
+    final service = await server
+        .getPrimaryService(_normalizeBluetoothUuid(serviceUuid))
+        .toDart;
     _serviceCache.update(
       deviceId,
       (services) {
@@ -1134,7 +1245,9 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
   }) async {
     final service =
         await _service(deviceId: deviceId, serviceUuid: serviceUuid);
-    return service.getCharacteristic(characteristicUuid).toDart;
+    return service
+        .getCharacteristic(_normalizeBluetoothUuid(characteristicUuid))
+        .toDart;
   }
 
   Future<_WebBluetoothRemoteGATTDescriptor> _descriptor({
@@ -1148,7 +1261,9 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
       serviceUuid: serviceUuid,
       characteristicUuid: characteristicUuid,
     );
-    return characteristic.getDescriptor(descriptorUuid).toDart;
+    return characteristic
+        .getDescriptor(_normalizeBluetoothUuid(descriptorUuid))
+        .toDart;
   }
 
   Future<BluetoothGattService> _serviceFromWeb(
@@ -1258,15 +1373,78 @@ class FlutterBluetoothPluginWeb extends FlutterBluetoothPluginPlatform {
     );
   }
 
+  bool _isCurrentScanSession(int sessionId) {
+    return _isSelectingDevice && _scanSessionId == sessionId;
+  }
+
+  void _finishScan(
+    int sessionId, {
+    required BluetoothScanStopReason reason,
+    String? message,
+  }) {
+    if (!_isCurrentScanSession(sessionId)) {
+      return;
+    }
+    _isSelectingDevice = false;
+    _scanSessionId++;
+    _sendScanState(BluetoothScanState.stopped,
+        reason: reason, message: message);
+  }
+
+  void _sendScanState(
+    BluetoothScanState state, {
+    BluetoothScanStopReason? reason,
+    String? message,
+  }) {
+    final event = BluetoothScanStateEvent(
+      state: state,
+      reason: reason,
+      message: message,
+    );
+    _scanStateController.add(event);
+    _scanEventsController.add(event);
+  }
+
+  bool _isChooserCancellation(String name) {
+    final normalized = name.toLowerCase();
+    return normalized.contains('notfounderror') ||
+        normalized.contains('aborterror') ||
+        normalized.contains('notallowederror');
+  }
+
   String _characteristicKey(
     String deviceId,
     String serviceUuid,
     String characteristicUuid,
   ) {
-    return '$deviceId|${serviceUuid.toLowerCase()}|${characteristicUuid.toLowerCase()}';
+    return [
+      deviceId,
+      _normalizeBluetoothUuid(serviceUuid),
+      _normalizeBluetoothUuid(characteristicUuid),
+    ].join('|');
   }
 
   bool _sameUuid(String first, String second) {
-    return first.toLowerCase() == second.toLowerCase();
+    return _normalizeBluetoothUuid(first) == _normalizeBluetoothUuid(second);
+  }
+
+  String _normalizeBluetoothUuid(String uuid) {
+    final value = uuid.trim().toLowerCase();
+    final compact = value.replaceAll('-', '');
+    final isHex = RegExp(r'^[0-9a-f]+$').hasMatch(compact);
+    if ((compact.length == 4 || compact.length == 8) && isHex) {
+      final assignedNumber = compact.padLeft(8, '0');
+      return '$assignedNumber-0000-1000-8000-00805f9b34fb';
+    }
+    if (compact.length == 32 && isHex) {
+      return [
+        compact.substring(0, 8),
+        compact.substring(8, 12),
+        compact.substring(12, 16),
+        compact.substring(16, 20),
+        compact.substring(20),
+      ].join('-');
+    }
+    return value;
   }
 }

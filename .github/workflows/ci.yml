@@ -20,12 +20,18 @@ jobs:
           channel: stable
           cache: true
       - run: flutter pub get
-      - run: dart format --output=none --set-exit-if-changed lib test
+      - run: flutter pub get
+        working-directory: example
+      - run: dart format --output=none --set-exit-if-changed lib test example/lib example/test example/integration_test
       - run: flutter analyze
+      - run: flutter analyze
+        working-directory: example
       - run: flutter test --no-pub
+      - run: flutter test --no-pub
+        working-directory: example
 
   quality:
-    name: Analyze and test
+    name: Analyze, test, and validate package
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -39,9 +45,25 @@ jobs:
         working-directory: example
       - run: dart format --output=none --set-exit-if-changed lib test example/lib example/test example/integration_test
       - run: flutter analyze
+      - run: flutter analyze
+        working-directory: example
       - run: flutter test --no-pub
       - run: flutter test --no-pub
         working-directory: example
+      - run: dart doc --validate-links
+      - name: Reject tracked generated files
+        shell: bash
+        run: |
+          forbidden="$(
+            git ls-files |
+              grep -E '(^|/)(pubspec\.lock|Podfile\.lock|GeneratedPluginRegistrant\.(h|m)|GeneratedPluginRegistrant\.swift|generated_plugin_registrant\.(cc|h)|generated_plugins\.cmake|local\.properties|gradlew|gradlew\.bat|gradle-wrapper\.jar)$' ||
+              true
+          )"
+          if [[ -n "$forbidden" ]]; then
+            echo "Generated or machine-local files are tracked:"
+            echo "$forbidden"
+            exit 1
+          fi
       - run: dart pub publish --dry-run
 
   android-and-web:
@@ -57,10 +79,11 @@ jobs:
       - run: flutter pub get
       - run: flutter pub get
         working-directory: example
-      - run: ./gradlew :flutter_bluetooth_plugin:testDebugUnitTest
-        working-directory: example/android
       - run: flutter build apk --debug --no-pub
         working-directory: example
+      - name: Run Android plugin unit tests
+        run: ./gradlew :flutter_bluetooth_plugin:testDebugUnitTest
+        working-directory: example/android
       - run: flutter build web --debug --no-pub
         working-directory: example
 
@@ -121,7 +144,7 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
           cache: true
-      - run: flutter config --enable-ios --enable-macos-desktop
+      - run: flutter config --enable-ios --enable-macos-desktop --enable-swift-package-manager
       - run: flutter pub get
       - run: flutter pub get
         working-directory: example
